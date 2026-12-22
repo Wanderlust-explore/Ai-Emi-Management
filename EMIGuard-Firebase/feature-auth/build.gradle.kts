@@ -34,5 +34,9 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
+    // Aligns compile classpath with com.google.guava:guava:32.1.3-android pulled at runtime by
+    // firebase-firestore/io.grpc, which otherwise replaces listenablefuture:1.0 with the empty
+    // 9999.0-empty-to-avoid-conflict-with-guava stub and breaks ProcessCameraProvider.getInstance().
+    implementation(libs.guava.android)
     testImplementation(libs.junit)
 }

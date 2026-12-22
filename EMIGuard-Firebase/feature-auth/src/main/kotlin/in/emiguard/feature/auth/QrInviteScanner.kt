@@ -44,12 +44,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.common.util.concurrent.ListenableFuture
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
 import `in`.emiguard.core.security.QrInviteParser
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
@@ -144,12 +146,18 @@ fun QrInviteScannerCard(
             }
 
             DisposableEffect(lifecycleOwner, previewView) {
-                val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
-                val mainExecutor = ContextCompat.getMainExecutor(context)
+                val cameraProviderFuture: ListenableFuture<ProcessCameraProvider> =
+                    ProcessCameraProvider.getInstance(context)
+                val mainExecutor: Executor = ContextCompat.getMainExecutor(context)
+                var boundCameraProvider: ProcessCameraProvider? = null
+                var isDisposed = false
 
                 val listener = Runnable {
+                    if (isDisposed) return@Runnable
                     runCatching {
-                        val cameraProvider = cameraProviderFuture.get()
+                        val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
+                        if (isDisposed) return@runCatching
+                        boundCameraProvider = cameraProvider
                         val preview = Preview.Builder().build().also {
                             it.setSurfaceProvider(previewView.surfaceProvider)
                         }
@@ -216,7 +224,8 @@ fun QrInviteScannerCard(
                 cameraProviderFuture.addListener(listener, mainExecutor)
 
                 onDispose {
-                    runCatching { cameraProviderFuture.get().unbindAll() }
+                    isDisposed = true
+                    runCatching { boundCameraProvider?.unbindAll() }
                     runCatching { barcodeScanner.close() }
                     analysisExecutor.shutdown()
                 }
