@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle dark shadow shield for crisp separation on orange -->
+    <path
+        android:fillColor="#4A1800"
+        android:fillAlpha="0.24"
+        android:pathData="M54,28.5C61,32 69,34 76,35.5L76,51.5C76,67.5 66,78 54,84.5C42,78 32,67.5 32,51.5L32,35.5C39,34 47,32 54,28.5Z" />
+    <!-- Outer crisp white EMIGuard shield (fits safely inside 66dp circle) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,26C61,29.5 69,31.5 76,33L76,49C76,65 66,75.5 54,82C42,75.5 32,65 32,49L32,33C39,31.5 47,29.5 54,26Z" />
+    <!-- Warm soft peach inner facet -->
+    <path
+        android:fillColor="#FFF4EC"
+        android:pathData="M54,30C60,33 66.5,34.7 72,36L72,49C72,62.5 63.8,71.5 54,77C44.2,71.5 36,62.5 36,49L36,36C41.5,34.7 48,33 54,30Z" />
+    <!-- Charcoal smartphone silhouette -->
+    <path
+        android:fillColor="#171B21"
+        android:pathData="M47.5,38.5H60.5C62.16,38.5 63.5,39.84 63.5,41.5V64.5C63.5,66.16 62.16,67.5 60.5,67.5H47.5C45.84,67.5 44.5,66.16 44.5,64.5V41.5C44.5,39.84 45.84,38.5 47.5,38.5Z" />
+    <!-- Screen inset -->
+    <path
+        android:fillColor="#21262E"
+        android:pathData="M48.3,41.5H59.7C60.53,41.5 61.2,42.17 61.2,43V61C61.2,61.83 60.53,62.5 59.7,62.5H48.3C47.47,62.5 46.8,61.83 46.8,61V43C46.8,42.17 47.47,41.5 48.3,41.5Z" />
+    <!-- Verified payment / active protection checkmark -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M49.4,52.2L52.6,55.4L58.8,49.0"
+        android:strokeColor="#FF7A1A"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.0" />
+    <!-- Home bar indicator -->
+    <path
+        android:fillColor="#94A3B8"
+        android:pathData="M51,64.2H57C57.5,64.2 57.9,64.6 57.9,65.1C57.9,65.6 57.5,66 57,66H51C50.5,66 50.1,65.6 50.1,65.1C50.1,64.6 50.5,64.2 51,64.2Z" />
+</vector>

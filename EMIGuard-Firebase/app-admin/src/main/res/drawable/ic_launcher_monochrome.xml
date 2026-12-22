@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield outline + rising bars for Android 13+ themed icons -->
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M54,26C61,29.5 69,31.5 76,33L76,49C76,65 66,75.5 54,82C42,75.5 32,65 32,49L32,33C39,31.5 47,29.5 54,26Z M47.5,38.5C45.84,38.5 44.5,39.84 44.5,41.5V64.5C44.5,66.16 45.84,67.5 47.5,67.5H60.5C62.16,67.5 63.5,66.16 63.5,64.5V41.5C63.5,39.84 62.16,38.5 60.5,38.5H47.5Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M50.1,53.5H50.9C51.4,53.5 51.8,53.9 51.8,54.4V59.0C51.8,59.5 51.4,59.9 50.9,59.9H50.1C49.6,59.9 49.2,59.5 49.2,59.0V54.4C49.2,53.9 49.6,53.5 50.1,53.5Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M53.6,49.5H54.4C54.9,49.5 55.3,49.9 55.3,50.4V59.0C55.3,59.5 54.9,59.9 54.4,59.9H53.6C53.1,59.9 52.7,59.5 52.7,59.0V50.4C52.7,49.9 53.1,49.5 53.6,49.5Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M57.1,45.5H57.9C58.4,45.5 58.8,45.9 58.8,46.4V59.0C58.8,59.5 58.4,59.9 57.9,59.9H57.1C56.6,59.9 56.2,59.5 56.2,59.0V46.4C56.2,45.9 56.6,45.5 57.1,45.5Z" />
+</vector>

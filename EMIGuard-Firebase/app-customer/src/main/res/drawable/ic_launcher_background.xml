@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Warm Orange brand base matching EmiGuardColors.OrangePrimary -->
+    <path
+        android:fillColor="#E65100"
+        android:pathData="M0,0H108V108H0Z" />
+    <!-- Bright upper warm facet matching EmiGuardColors.OrangeBright -->
+    <path
+        android:fillColor="#FF7A1A"
+        android:pathData="M0,0H108V48L0,84Z" />
+    <!-- Soft subtle depth vignette at bottom -->
+    <path
+        android:fillColor="#4A1800"
+        android:fillAlpha="0.22"
+        android:pathData="M0,84L108,64V108H0Z" />
+    <!-- Subtle inner glow ring -->
+    <path
+        android:fillColor="#FFE5D0"
+        android:fillAlpha="0.12"
+        android:pathData="M54,12C77.2,12 96,30.8 96,54C96,77.2 77.2,96 54,96C30.8,96 12,77.2 12,54C12,30.8 30.8,12 54,12Z" />
+</vector>
