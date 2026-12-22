@@ -426,21 +426,33 @@ class AdminMainViewModel @Inject constructor(
     }
 
     fun uploadCustomerSignatureBytes(fileName: String, pngBytes: ByteArray) {
+        uploadCustomerImageBytes("SIGNATURE", "signatures", fileName, "image/png", pngBytes)
+    }
+
+    fun uploadCustomerImageBytes(
+        docKind: String,
+        folder: String,
+        fileName: String,
+        contentType: String,
+        imageBytes: ByteArray
+    ) {
         val customer = _state.value.selectedCustomer ?: return
-        lastUploadRetryAction = { uploadCustomerSignatureBytes(fileName, pngBytes) }
+        lastUploadRetryAction = {
+            uploadCustomerImageBytes(docKind, folder, fileName, contentType, imageBytes)
+        }
         activeUploadHandle = gateway.uploadPrivateCustomerFile(
             orgId = _state.value.orgId,
             customerId = customer.customerId,
-            folder = "signatures",
+            folder = folder,
             fileName = fileName,
-            contentType = "image/png",
-            fileSizeBytes = pngBytes.size.toLong(),
-            sourceBytes = pngBytes,
+            contentType = contentType,
+            fileSizeBytes = imageBytes.size.toLong(),
+            sourceBytes = imageBytes,
             onStateChange = { newState ->
                 _state.update { it.copy(uploadState = newState) }
                 if (newState is PrivateUploadState.Completed) {
                     activeUploadHandle = null
-                    registerCustomerDocument("SIGNATURE", newState.fileName, newState.storagePath, "image/png")
+                    registerCustomerDocument(docKind, newState.fileName, newState.storagePath, contentType)
                 } else if (newState is PrivateUploadState.Failed || newState is PrivateUploadState.Cancelled) {
                     activeUploadHandle = null
                 }
@@ -501,7 +513,14 @@ class AdminMainViewModel @Inject constructor(
         }
     }
 
-    fun registerDevice(brand: String, model: String, imei1: String, priceRupees: Long) {
+    fun registerDevice(
+        brand: String,
+        model: String,
+        imei1: String,
+        priceRupees: Long,
+        imei2: String? = null,
+        serialNumber: String? = null
+    ) {
         viewModelScope.launch {
             val slug = "${brand.trim()}-${model.trim()}"
                 .lowercase()
@@ -510,19 +529,20 @@ class AdminMainViewModel @Inject constructor(
                 .take(48)
                 .ifBlank { "device-model" }
             val pricePaise = priceRupees.coerceAtLeast(1L) * 100L
-            val res = gateway.callRegisterProductAndDevice(
-                hashMapOf(
-                    "organizationId" to _state.value.orgId,
-                    "branchId" to _state.value.branchId,
-                    "productId" to "prod-$slug",
-                    "category" to "SMARTPHONE",
-                    "brand" to brand.trim(),
-                    "modelName" to model.trim(),
-                    "purchasePricePaise" to pricePaise,
-                    "sellingPricePaise" to pricePaise,
-                    "imei1" to imei1.trim()
-                )
+            val payload = hashMapOf<String, Any>(
+                "organizationId" to _state.value.orgId,
+                "branchId" to _state.value.branchId,
+                "productId" to "prod-$slug",
+                "category" to "SMARTPHONE",
+                "brand" to brand.trim(),
+                "modelName" to model.trim(),
+                "purchasePricePaise" to pricePaise,
+                "sellingPricePaise" to pricePaise
             )
+            if (imei1.isNotBlank()) payload["imei1"] = imei1.trim()
+            if (!imei2.isNullOrBlank()) payload["imei2"] = imei2.trim()
+            if (!serialNumber.isNullOrBlank()) payload["serialNumber"] = serialNumber.trim()
+            val res = gateway.callRegisterProductAndDevice(payload)
             _state.update {
                 it.copy(
                     statusMessage = if (res is AppResult.Success) {
@@ -984,6 +1004,7 @@ private fun AdminShell(
                         uploadState = uiState.uploadState,
                         onUploadDocumentUri = adminVm::uploadCustomerDocumentUri,
                         onUploadSignatureBytes = adminVm::uploadCustomerSignatureBytes,
+                        onUploadImageBytes = adminVm::uploadCustomerImageBytes,
                         onCancelUpload = adminVm::cancelCustomerUpload,
                         onRetryUpload = adminVm::retryCustomerUpload
                     )
@@ -1004,7 +1025,9 @@ private fun AdminShell(
                         )
                         AdminTab.INVENTORY -> InventoryScreen(
                             devices = uiState.devices,
-                            onRegisterDevice = adminVm::registerDevice
+                            onRegisterDevice = { brand, model, imei1, price, imei2, serial ->
+                                adminVm.registerDevice(brand, model, imei1, price, imei2, serial)
+                            }
                         )
                         AdminTab.AGREEMENTS -> AgreementsListScreen(
                             agreements = uiState.agreements,

@@ -1,11 +1,14 @@
 package `in`.emiguard.feature.customers
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +30,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -180,13 +184,34 @@ fun CustomersListScreen(
         var address by remember { mutableStateOf("") }
         var consent by remember { mutableStateOf(false) }
 
+        val normalizedPhone = phone.trim()
+        val phoneDigits = normalizedPhone.filter { it.isDigit() }
+        val isPhoneValid = phoneDigits.length in 10..15 &&
+            normalizedPhone.all { it.isDigit() || it == '+' } &&
+            (!normalizedPhone.contains('+') || normalizedPhone.startsWith('+'))
+
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             title = { Text("Register Customer") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Full Name") }, singleLine = true)
-                    OutlinedTextField(value = phone, onValueChange = { phone = it }, label = { Text("Mobile (+91...)") }, singleLine = true)
+                    OutlinedTextField(
+                        value = phone,
+                        onValueChange = { phone = it },
+                        label = { Text("Mobile (+91...)") },
+                        singleLine = true,
+                        isError = phone.length > 3 && !isPhoneValid,
+                        supportingText = {
+                            Text(
+                                if (phone.length > 3 && !isPhoneValid) {
+                                    "Enter 10–15 digits (optional leading +)."
+                                } else {
+                                    "Email is not required — customers can sign in with Phone OTP."
+                                }
+                            )
+                        }
+                    )
                     OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("Address") })
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = consent, onCheckedChange = { consent = it })
@@ -196,9 +221,9 @@ fun CustomersListScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = name.isNotBlank() && phone.length >= 10 && consent,
+                    enabled = name.isNotBlank() && isPhoneValid && consent,
                     onClick = {
-                        onAddCustomer(name, phone, address, consent)
+                        onAddCustomer(name.trim(), normalizedPhone, address.trim(), consent)
                         showAddDialog = false
                     }
                 ) { Text("Save") }
@@ -237,6 +262,7 @@ fun CustomerDetailScreen(
     uploadState: PrivateUploadState = PrivateUploadState.Idle,
     onUploadDocumentUri: ((docKind: String, folder: String, fileName: String, mimeType: String, sizeBytes: Long, uri: Uri) -> Unit)? = null,
     onUploadSignatureBytes: ((fileName: String, pngBytes: ByteArray) -> Unit)? = null,
+    onUploadImageBytes: ((docKind: String, folder: String, fileName: String, contentType: String, imageBytes: ByteArray) -> Unit)? = null,
     onCancelUpload: (() -> Unit)? = null,
     onRetryUpload: (() -> Unit)? = null
 ) {
@@ -245,6 +271,8 @@ fun CustomerDetailScreen(
     var showDocumentDialog by remember { mutableStateOf(false) }
     var showSignaturePad by remember { mutableStateOf(false) }
     var pendingCategory by remember { mutableStateOf<UploadCategory?>(null) }
+    var pendingCameraCategory by remember { mutableStateOf<UploadCategory?>(null) }
+    var cameraFeedback by remember { mutableStateOf<String?>(null) }
 
     val openDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -263,7 +291,61 @@ fun CustomerDetailScreen(
                 if (sizeIdx >= 0 && !c.isNull(sizeIdx)) sizeBytes = c.getLong(sizeIdx)
             }
         }
+        cameraFeedback = null
         onUploadDocumentUri?.invoke(cat.docKind, cat.folder, fileName, mime, sizeBytes, uri)
+    }
+
+    val takePhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        val cat = pendingCameraCategory ?: return@rememberLauncherForActivityResult
+        if (bitmap == null) {
+            cameraFeedback = "Camera capture cancelled. You can retry or select a file instead."
+            return@rememberLauncherForActivityResult
+        }
+        val out = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+        val jpegBytes = out.toByteArray()
+        cameraFeedback = null
+        onUploadImageBytes?.invoke(
+            cat.docKind,
+            cat.folder,
+            "${cat.folder}_cam_${System.currentTimeMillis()}.jpg",
+            "image/jpeg",
+            jpegBytes
+        )
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val cat = pendingCameraCategory
+        if (granted && cat != null) {
+            cameraFeedback = null
+            runCatching { takePhotoLauncher.launch(null) }
+                .onFailure {
+                    cameraFeedback = "No camera app available. Please pick a photo using the upload buttons below."
+                }
+        } else {
+            cameraFeedback = "Camera permission denied. Use the file upload buttons to attach an existing photo or PDF."
+        }
+    }
+
+    val launchCameraCapture: (UploadCategory) -> Unit = { cat ->
+        pendingCameraCategory = cat
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            cameraFeedback = null
+            runCatching { takePhotoLauncher.launch(null) }
+                .onFailure {
+                    cameraFeedback = "No camera app available. Please pick a photo using the upload buttons below."
+                }
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
     }
 
     LazyColumn(
@@ -398,8 +480,23 @@ fun CustomerDetailScreen(
                 Text("KYC & Consent Uploads", style = MaterialTheme.typography.titleMedium)
                 TextButton(onClick = { showDocumentDialog = true }) { Text("Manual Path") }
             }
-            if (onUploadDocumentUri != null || onUploadSignatureBytes != null) {
+            if (onUploadDocumentUri != null || onUploadSignatureBytes != null || onUploadImageBytes != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (onUploadImageBytes != null) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            kycUploadCategories.take(2).forEach { cat ->
+                                Button(
+                                    onClick = { launchCameraCapture(cat) },
+                                    enabled = uploadState !is PrivateUploadState.Uploading,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Outlined.PhotoCamera, contentDescription = null)
+                                    Spacer(modifier = Modifier.padding(2.dp))
+                                    Text(if (cat.docKind == "CUSTOMER_PHOTO") "Take Photo" else "Capture ID", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         kycUploadCategories.take(2).forEach { cat ->
                             OutlinedButton(
@@ -431,6 +528,13 @@ fun CustomerDetailScreen(
                                 Text(cat.label, maxLines = 1)
                             }
                         }
+                    }
+                    if (cameraFeedback != null) {
+                        Text(
+                            text = cameraFeedback ?: "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
                     if (onUploadSignatureBytes != null) {
                         Button(
@@ -670,22 +774,29 @@ private fun SignaturePadDialog(
                         strokeJoin = Paint.Join.ROUND
                         isAntiAlias = true
                     }
-                    // Normalize drawn points roughly to the exported bitmap bounds
+                    // Crop and center drawn stroke bounds inside the exported bitmap with uniform padding
                     val allPoints = strokes.flatten()
-                    val maxX = (allPoints.maxOfOrNull { it.x } ?: 1f).coerceAtLeast(1f)
-                    val maxY = (allPoints.maxOfOrNull { it.y } ?: 1f).coerceAtLeast(1f)
-                    val scaleX = (canvasWidth - 40f) / maxX
-                    val scaleY = (canvasHeight - 40f) / maxY
-                    val scale = minOf(scaleX, scaleY, 2f)
+                    val minX = allPoints.minOfOrNull { it.x } ?: 0f
+                    val minY = allPoints.minOfOrNull { it.y } ?: 0f
+                    val maxX = allPoints.maxOfOrNull { it.x } ?: 1f
+                    val maxY = allPoints.maxOfOrNull { it.y } ?: 1f
+                    val drawWidth = (maxX - minX).coerceAtLeast(1f)
+                    val drawHeight = (maxY - minY).coerceAtLeast(1f)
+                    val paddingPx = 24f
+                    val scaleX = (canvasWidth - paddingPx * 2f) / drawWidth
+                    val scaleY = (canvasHeight - paddingPx * 2f) / drawHeight
+                    val scale = minOf(scaleX, scaleY, 3f)
+                    val offsetX = (canvasWidth - drawWidth * scale) / 2f
+                    val offsetY = (canvasHeight - drawHeight * scale) / 2f
                     strokes.forEach { pts ->
                         for (i in 1 until pts.size) {
                             val a = pts[i - 1]
                             val b = pts[i]
                             androidCanvas.drawLine(
-                                20f + a.x * scale,
-                                20f + a.y * scale,
-                                20f + b.x * scale,
-                                20f + b.y * scale,
+                                offsetX + (a.x - minX) * scale,
+                                offsetY + (a.y - minY) * scale,
+                                offsetX + (b.x - minX) * scale,
+                                offsetY + (b.y - minY) * scale,
                                 paint
                             )
                         }

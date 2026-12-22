@@ -24,4 +24,12 @@ dependencies {
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
     implementation(libs.hilt.navigation.compose)
+    implementation(libs.mlkit.barcode.scanning)
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
+    // Aligns compile classpath with com.google.guava:guava:32.1.3-android pulled at runtime by
+    // firebase-firestore/io.grpc, preventing listenablefuture stub conflicts with ProcessCameraProvider.
+    implementation(libs.guava.android)
 }

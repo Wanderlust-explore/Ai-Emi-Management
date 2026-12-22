@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { addMonthsIso, allocatePaymentOldestFirst, calculateEmiSchedule } from '../src/emiEngine';
+import { REAL_DEVICE_RESTRICTIONS_ENABLED } from '../src/financingProvider';
 import { InMemoryTransactionalStore } from '../src/inMemoryStore';
 import { buildDocumentStoragePath, generateFinancialPdfBuffer } from '../src/pdfGenerator';
 import {
@@ -1981,6 +1982,252 @@ describe('P0 Onboarding Bootstrap & Staff Invitation Security Suite', () => {
       svc.validateStaffSession(invitedStaff, { organizationId: 'patel-mobiles' }),
       /revoked or inactive/
     );
+  });
+});
+
+describe('Post-Merge Validation & Launch Completion Regression Suite', () => {
+  it('completes phone-only customer lifecycle (no email) through ₹20k EMI, QR redemption, ₹100 payment, reversal, duplicate/concurrent/unauthorized guards, and final payoff', async () => {
+    assert.equal(REAL_DEVICE_RESTRICTIONS_ENABLED, false);
+
+    const store = new InMemoryTransactionalStore('2027-08-15T10:00:00.000Z');
+    const svc = new EmiGuardBackendService(store);
+
+    const ownerAuth: AuthContext = {
+      uid: 'pm-owner',
+      email: 'owner@meridianmobiles.in',
+      emailVerified: true,
+      phoneNumber: '+919900123401',
+    };
+    const phoneOnlyCustomerAuth: AuthContext = {
+      uid: 'pm-cust-phone-only',
+      emailVerified: false,
+      phoneNumber: '+919800123402',
+    };
+    const unauthorizedAuth: AuthContext = {
+      uid: 'pm-stranger',
+      email: 'stranger@example.com',
+      emailVerified: true,
+      phoneNumber: '+919700123403',
+    };
+    const orgId = 'meridian-mobiles';
+
+    // 1. Owner registers shop and main branch, then adds a secondary branch
+    const { branchId: mainBranchId } = await svc.createOrganization(ownerAuth, {
+      organizationId: orgId,
+      name: 'Meridian Mobiles',
+      gstin: '24BBBBB1111B1Z2',
+      supportPhone: '+919900123401',
+      supportEmail: 'owner@meridianmobiles.in',
+      mainBranchName: 'City Center',
+      mainBranchCode: 'CC',
+      address: 'CG Road, Ahmedabad',
+    });
+    const secondBranch = await svc.createBranch(ownerAuth, {
+      organizationId: orgId,
+      name: 'Navrangpura',
+      code: 'NV',
+      address: 'Navrangpura, Ahmedabad',
+    });
+    assert.ok(secondBranch.branchId);
+
+    // 2. Register customer WITHOUT email (explicit consent required)
+    const { customerId } = await svc.createCustomer(ownerAuth, {
+      organizationId: orgId,
+      branchId: mainBranchId,
+      fullName: 'Aarav Patel',
+      phone: '+919800123402',
+      email: '',
+      address: 'Navrangpura, Ahmedabad',
+      consentGiven: true,
+    });
+    const storedCustomer = store.snapshotDoc(`organizations/${orgId}/customers/${customerId}`);
+    assert.equal(storedCustomer?.email, '');
+    assert.equal(storedCustomer?.linkedUserId, null);
+
+    // 3. Register dual-IMEI smartphone (valid Luhn IMEIs) and block duplicate IMEI2 reuse
+    const { deviceId } = await svc.registerProductAndDevice(ownerAuth, {
+      organizationId: orgId,
+      branchId: mainBranchId,
+      productId: 'prod-pm-a55',
+      category: 'SMARTPHONE',
+      brand: 'Samsung',
+      modelName: 'Galaxy A55',
+      purchasePricePaise: 1750000,
+      sellingPricePaise: 2000000,
+      imei1: '356938035643809',
+      imei2: '490154203237518',
+    });
+    await assert.rejects(
+      svc.registerProductAndDevice(ownerAuth, {
+        organizationId: orgId,
+        branchId: mainBranchId,
+        productId: 'prod-pm-a55',
+        category: 'SMARTPHONE',
+        brand: 'Samsung',
+        modelName: 'Galaxy A55',
+        purchasePricePaise: 1750000,
+        sellingPricePaise: 2000000,
+        imei1: '490154203237518',
+      }),
+      /Duplicate identifier/i
+    );
+
+    // 4. Create canonical ₹20,000 / ₹5,000 / 12% flat / 6m / ₹0 fee EMI agreement
+    const sale = await svc.createSaleAtomic(ownerAuth, {
+      organizationId: orgId,
+      branchId: mainBranchId,
+      customerId,
+      deviceId,
+      agreementNumber: 'MM-PM-0001',
+      downPaymentPaise: 500000,
+      annualRateBps: 1200,
+      tenureMonths: 6,
+      processingFeePaise: 0,
+      method: 'FLAT_RATE',
+      firstDueDate: '2027-09-15',
+      roundToRupee: true,
+      idempotencyKey: 'pm-sale-001',
+      customerConsentAccepted: true,
+      kfsAccepted: true,
+    });
+    const storedAgr = store.snapshotDoc(`organizations/${orgId}/agreements/${sale.agreementId}`);
+    assert.equal(storedAgr?.principalPaise, 1500000);
+    assert.equal(storedAgr?.downPaymentPaise, 500000);
+    assert.equal(sale.totalInterestPaise, 90000);
+    assert.equal(sale.regularInstallmentPaise, 265000);
+    assert.equal(sale.totalRepaymentPaise, 1590000);
+    assert.equal(
+      (storedAgr?.downPaymentPaise as number) +
+        (storedAgr?.totalRepaymentPaise as number) +
+        ((storedAgr?.processingFeePaise as number) ?? 0),
+      2090000
+    );
+
+    // 5. Issue single-use QR invitation & verify unauthenticated / missing-consent guards
+    const invite = await svc.createCustomerInvitation(ownerAuth, {
+      organizationId: orgId,
+      customerId,
+      agreementId: sale.agreementId,
+    });
+    assert.ok(parseAndValidateQrInvitePayload(invite.qrPayload));
+
+    await assert.rejects(
+      svc.redeemCustomerInvitation(null, {
+        organizationId: orgId,
+        inviteCode: invite.qrPayload,
+        acceptedAgreementAndPrivacy: true,
+      }),
+      /Authentication required/i
+    );
+    await assert.rejects(
+      svc.redeemCustomerInvitation(phoneOnlyCustomerAuth, {
+        organizationId: orgId,
+        inviteCode: invite.qrPayload,
+        acceptedAgreementAndPrivacy: false,
+      }),
+      /accept agreement terms and privacy notice/i
+    );
+
+    // 6. Phone-only customer (no email) redeems QR invitation successfully
+    const redeemed = await svc.redeemCustomerInvitation(phoneOnlyCustomerAuth, {
+      organizationId: orgId,
+      inviteCode: invite.qrPayload,
+      acceptedAgreementAndPrivacy: true,
+    });
+    assert.equal(redeemed.customerId, customerId);
+    assert.equal(
+      store.snapshotDoc(`organizations/${orgId}/customers/${customerId}`)?.linkedUserId,
+      phoneOnlyCustomerAuth.uid
+    );
+    // Phone-only customer cannot execute staff actions
+    await assert.rejects(
+      svc.recordPayment(phoneOnlyCustomerAuth, {
+        organizationId: orgId,
+        agreementId: sale.agreementId,
+        amountPaise: 10000,
+        method: 'UPI_VERIFIED',
+        providerVerified: true,
+        idempotencyKey: 'pm-cust-hack-001',
+      }),
+      /Active staff membership required/
+    );
+
+    // 7. Record ₹100 payment (10000 paise) -> ₹15,800 (1580000 paise) remaining
+    const pay100 = await svc.recordPayment(ownerAuth, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      amountPaise: 10000,
+      method: 'UPI_VERIFIED',
+      providerVerified: true,
+      referenceNumber: 'UPI-PM-100',
+      idempotencyKey: 'pm-pay-100',
+    });
+    assert.equal(pay100.newOutstandingPaise, 1580000);
+
+    // Concurrent duplicate replay produces exactly one charge
+    const dupReplays = await Promise.all([
+      svc.recordPayment(ownerAuth, {
+        organizationId: orgId,
+        agreementId: sale.agreementId,
+        amountPaise: 10000,
+        method: 'UPI_VERIFIED',
+        providerVerified: true,
+        referenceNumber: 'UPI-PM-100',
+        idempotencyKey: 'pm-pay-100',
+      }),
+      svc.recordPayment(ownerAuth, {
+        organizationId: orgId,
+        agreementId: sale.agreementId,
+        amountPaise: 10000,
+        method: 'UPI_VERIFIED',
+        providerVerified: true,
+        referenceNumber: 'UPI-PM-100',
+        idempotencyKey: 'pm-pay-100',
+      }),
+    ]);
+    assert.ok(dupReplays.every((r) => r.alreadyProcessed && r.paymentId === pay100.paymentId));
+    assert.equal(
+      store.snapshotDoc(`organizations/${orgId}/agreements/${sale.agreementId}`)?.outstandingPaise,
+      1580000
+    );
+
+    // 8. Unauthorized reversal rejected, owner reversal restores ₹15,900 & net daily summary 0
+    await assert.rejects(
+      svc.reversePayment(unauthorizedAuth, {
+        organizationId: orgId,
+        paymentId: pay100.paymentId,
+        reason: 'Unauthorized reversal attempt',
+        idempotencyKey: 'pm-unauth-rev',
+      }),
+      /Active staff membership required/
+    );
+    const rev100 = await svc.reversePayment(ownerAuth, {
+      organizationId: orgId,
+      paymentId: pay100.paymentId,
+      reason: 'Customer UPI slip bounced',
+      idempotencyKey: 'pm-rev-100',
+    });
+    assert.equal(rev100.newOutstandingPaise, 1590000);
+    const daySummary = store.snapshotDoc(`organizations/${orgId}/daily_collection_summaries/2027-08-15`);
+    assert.equal(daySummary?.totalCollectedPaise, 0);
+    assert.equal(daySummary?.reversalPaise, 10000);
+
+    // 9. Final payoff completes agreement and releases simulated financing record
+    const payoff = await svc.recordPayment(ownerAuth, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      amountPaise: 1590000,
+      method: 'BANK_TRANSFER',
+      referenceNumber: 'IMPS-PM-FINAL',
+      idempotencyKey: 'pm-payoff',
+    });
+    assert.equal(payoff.newOutstandingPaise, 0);
+    const finalAgr = store.snapshotDoc(`organizations/${orgId}/agreements/${sale.agreementId}`);
+    assert.equal(finalAgr?.status, 'COMPLETED');
+    const provRec = store.snapshotDoc(`organizations/${orgId}/financing_provider_records/prov_${sale.agreementId}`);
+    assert.equal(provRec?.mode, 'SIMULATED_ONLY');
+    assert.equal(provRec?.enrollmentStatus, 'RELEASED');
+    assert.equal(provRec?.realRestrictionsEnabled, false);
   });
 });
 

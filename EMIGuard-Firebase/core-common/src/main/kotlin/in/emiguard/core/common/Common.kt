@@ -51,3 +51,45 @@ object SafeLogger {
 
     fun redactInviteCode(code: String): String = "EG-****"
 }
+
+/**
+ * Shared IMEI formatting, barcode extraction, and Luhn check-digit helper.
+ * Used client-side in inventory and sales flows without blocking legitimate
+ * serial-number fallbacks or legacy non-Luhn fixture records.
+ */
+object ImeiValidator {
+    fun digitsOnly(raw: String): String = raw.filter { it.isDigit() }.take(15)
+
+    fun isFifteenDigits(imei: String): Boolean =
+        imei.length == 15 && imei.all { it.isDigit() }
+
+    fun isValidLuhn(imei: String): Boolean {
+        if (!isFifteenDigits(imei)) return false
+        var sum = 0
+        for (i in 0 until 15) {
+            var d = imei[14 - i] - '0'
+            if (i % 2 == 1) {
+                d *= 2
+                if (d > 9) d -= 9
+            }
+            sum += d
+        }
+        return sum % 10 == 0
+    }
+
+    /**
+     * Extracts a clean 15-digit IMEI from common 1D retail box barcodes such as
+     * raw digits, "IMEI:356938035643809", or hyphen/space-separated values.
+     */
+    fun extractImeiFromBarcode(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        val directMatch = Regex("""(?:IMEI\s*[:#-]?\s*)?(\d{15})\b""", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+        if (directMatch != null) return directMatch.groupValues[1]
+        val compact = trimmed.replace(Regex("""[\s\-/]"""), "")
+        if (compact.length == 15 && compact.all { it.isDigit() }) return compact
+        return null
+    }
+}
+
