@@ -115,6 +115,7 @@ import `in`.emiguard.core.security.DeviceRestrictionPolicy
 import `in`.emiguard.feature.agreements.AgreementDetailScreen
 import `in`.emiguard.feature.agreements.AgreementsListScreen
 import `in`.emiguard.feature.auth.AuthViewModel
+import `in`.emiguard.feature.auth.EmailVerificationScreen
 import `in`.emiguard.feature.auth.SessionVerificationStatus
 import `in`.emiguard.feature.auth.SignInScreen
 import `in`.emiguard.feature.compatibility.CompatibilityDashboardScreen
@@ -173,6 +174,9 @@ data class AdminDashboardState(
     val selectedInstallments: List<Installment> = emptyList(),
     val selectedProviderStatus: ProviderStatusInfo? = null,
     val inviteResult: CustomerInvitationResult? = null,
+    val staffInviteCode: String? = null,
+    val staffInviteExpiresAt: String? = null,
+    val isCreatingOrg: Boolean = false,
     val statusMessage: String? = null,
     val showSaleWizard: Boolean = false,
     val isLoading: Boolean = false,
@@ -604,13 +608,69 @@ class AdminMainViewModel @Inject constructor(
         }
     }
 
+    fun saveOnboardingDraft(json: String) {
+        viewModelScope.launch { prefs.setOnboardingDraftJson(json) }
+    }
+
     fun createOrganization(orgId: String, name: String, gstin: String) {
         viewModelScope.launch {
-            val res = gateway.callCreateOrganization(orgId.trim().lowercase(), name.trim(), gstin.trim())
+            val cleanOrg = orgId.trim().lowercase()
+            val res = gateway.callCreateOrganization(
+                organizationId = cleanOrg,
+                name = name.trim(),
+                gstin = gstin.trim(),
+                mainBranchName = "${name.trim()} — Main Branch",
+                mainBranchCode = "MAIN",
+                address = "Main Showroom"
+            )
             _state.update {
                 it.copy(statusMessage = if (res is AppResult.Success) "Organization created." else (res as AppResult.Error).message)
             }
-            if (res is AppResult.Success) setActiveTenant(orgId.trim().lowercase())
+            if (res is AppResult.Success) setActiveTenant(cleanOrg)
+        }
+    }
+
+    fun createOrganizationFromWizard(
+        draft: ShopOnboardingDraft,
+        onCreated: (String, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _state.update { it.copy(isCreatingOrg = true, statusMessage = null) }
+            val cleanOrg = draft.orgSlug.trim().lowercase()
+            val res = gateway.callCreateOrganization(
+                organizationId = cleanOrg,
+                name = draft.shopName.trim(),
+                ownerName = draft.ownerName.trim(),
+                gstin = draft.gstin.trim(),
+                supportPhone = draft.mobile.trim(),
+                supportEmail = draft.email.trim(),
+                mainBranchName = draft.branchName.trim(),
+                mainBranchCode = draft.branchCode.trim().uppercase(),
+                address = draft.address.trim(),
+                city = draft.city.trim(),
+                state = draft.state.trim(),
+                pinCode = draft.pinCode.trim(),
+                upiId = draft.upiId.trim(),
+                shopLogoUrl = draft.shopLogoUrl.trim(),
+                idempotencyKey = draft.idempotencyKey
+            )
+            when (res) {
+                is AppResult.Error -> {
+                    _state.update { it.copy(isCreatingOrg = false, statusMessage = res.message) }
+                }
+                is AppResult.Success -> {
+                    val createdBranch = res.data["branchId"] as? String ?: "$cleanOrg-main"
+                    prefs.clearOnboardingDraft()
+                    setActiveTenant(cleanOrg, createdBranch)
+                    _state.update {
+                        it.copy(
+                            isCreatingOrg = false,
+                            statusMessage = "Shop registered and OWNER access verified."
+                        )
+                    }
+                    onCreated(cleanOrg, createdBranch)
+                }
+            }
         }
     }
 
@@ -639,6 +699,33 @@ class AdminMainViewModel @Inject constructor(
             }
             refreshAll()
         }
+    }
+
+    fun createStaffInvitation(role: StaffRole, intendedEmail: String, displayName: String, ttlHours: Int) {
+        viewModelScope.launch {
+            val res = gateway.callCreateStaffInvitation(
+                orgId = _state.value.orgId,
+                role = role,
+                branchIds = listOf(_state.value.branchId),
+                intendedEmail = intendedEmail,
+                displayName = displayName,
+                ttlHours = ttlHours
+            )
+            when (res) {
+                is AppResult.Error -> _state.update { it.copy(statusMessage = res.message) }
+                is AppResult.Success -> _state.update {
+                    it.copy(
+                        staffInviteCode = res.data["inviteCode"] as? String,
+                        staffInviteExpiresAt = res.data["expiresAt"] as? String,
+                        statusMessage = "One-time staff invite generated. Share securely."
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissStaffInvite() {
+        _state.update { it.copy(staffInviteCode = null, staffInviteExpiresAt = null) }
     }
 
     fun generateInviteQr(agreement: Agreement) {
@@ -723,44 +810,83 @@ class AdminMainActivity : ComponentActivity() {
                 PhoneAuthProvider.verifyPhoneNumber(options)
             }
 
+            val onboardingDraftJson by adminVm.prefs.onboardingDraftJson.collectAsState(initial = "")
+
             EmiGuardTheme(themeMode = themeMode) {
-                if (!authState.isSignedIn) {
-                    SignInScreen(
-                        appTitle = "EMIGuard Admin",
-                        subtitle = "Shivam Electronics • Authorized Staff Console",
-                        uiState = authState,
-                        showCustomerOnboarding = false,
-                        onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = true) },
-                        onForgotPassword = authVm::sendPasswordReset,
-                        onRedeemInvite = { _, _, _ -> },
-                        onSendPhoneOtp = sendPhoneOtp,
-                        onVerifyPhoneOtp = { code -> authVm.verifyOtpCode(code, requireStaffRole = true) }
-                    )
-                } else {
-                    LaunchedEffect(authState.userUid, savedOrgId, savedBranchId) {
-                        adminVm.setActiveTenant(savedOrgId, savedBranchId)
-                        authVm.verifyCurrentSession(requireStaffRole = true, orgId = savedOrgId)
+                when {
+                    !authState.isSignedIn -> {
+                        SignInScreen(
+                            appTitle = "EMIGuard Admin",
+                            subtitle = "Retailer Staff & Owner Console",
+                            uiState = authState,
+                            showCustomerOnboarding = false,
+                            onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = true) },
+                            onEmailRegister = { n, e, p, c ->
+                                authVm.registerWithEmail(n, e, p, c, requireStaffRole = true)
+                            },
+                            onForgotPassword = authVm::sendPasswordReset,
+                            onRedeemInvite = { _, _, _ -> },
+                            onSendPhoneOtp = sendPhoneOtp,
+                            onVerifyPhoneOtp = { code -> authVm.verifyOtpCode(code, requireStaffRole = true) }
+                        )
                     }
-                    val isSessionAuthorized = authState.verificationStatus == SessionVerificationStatus.AUTHORIZED
-                    val role = authState.membership?.role
-                    AdminShell(
-                        isExpanded = widthSizeClass != WindowWidthSizeClass.Compact,
-                        isOnline = isOnline,
-                        lastSync = lastSync,
-                        uiState = uiState,
-                        isSessionAuthorized = isSessionAuthorized,
-                        canReverse = isSessionAuthorized && role?.canReversePayment() == true,
-                        canManageStaff = isSessionAuthorized && role?.canManageStaff() == true,
-                        canManageDisputes = isSessionAuthorized && role?.canManageDisputes() == true,
-                        themeMode = themeMode,
-                        onThemeChange = adminVm::setTheme,
-                        onSwitchOrg = { newOrg ->
-                            adminVm.setActiveTenant(newOrg)
-                            authVm.switchOrganization(newOrg, requireStaffRole = true)
-                        },
-                        onSignOut = authVm::signOut,
-                        adminVm = adminVm
-                    )
+                    authState.verificationStatus == SessionVerificationStatus.EMAIL_VERIFICATION_REQUIRED -> {
+                        EmailVerificationScreen(
+                            email = authState.userEmail,
+                            isLoading = authState.isLoading,
+                            errorMessage = authState.errorMessage,
+                            infoMessage = authState.infoMessage,
+                            onCheckVerified = { authVm.checkEmailVerifiedAndProceed(requireStaffRole = true) },
+                            onResendEmail = authVm::resendVerificationEmail,
+                            onSignOut = authVm::signOut
+                        )
+                    }
+                    authState.verificationStatus == SessionVerificationStatus.ONBOARDING_REQUIRED -> {
+                        ShopOnboardingScreen(
+                            authState = authState,
+                            savedDraftJson = onboardingDraftJson,
+                            isSubmitting = uiState.isCreatingOrg,
+                            statusMessage = uiState.statusMessage,
+                            onSaveDraft = adminVm::saveOnboardingDraft,
+                            onSubmitOrganization = { draft ->
+                                adminVm.createOrganizationFromWizard(draft) { createdOrg, _ ->
+                                    authVm.verifyCurrentSession(requireStaffRole = true, orgId = createdOrg)
+                                }
+                            },
+                            onAcceptStaffInvite = { orgId, code ->
+                                authVm.acceptStaffInvitation(orgId, code) { acceptedOrg, branch ->
+                                    adminVm.setActiveTenant(acceptedOrg, branch)
+                                }
+                            },
+                            onSignOut = authVm::signOut
+                        )
+                    }
+                    else -> {
+                        LaunchedEffect(authState.userUid, savedOrgId, savedBranchId) {
+                            adminVm.setActiveTenant(savedOrgId, savedBranchId)
+                            authVm.verifyCurrentSession(requireStaffRole = true, orgId = savedOrgId)
+                        }
+                        val isSessionAuthorized = authState.verificationStatus == SessionVerificationStatus.AUTHORIZED
+                        val role = authState.membership?.role
+                        AdminShell(
+                            isExpanded = widthSizeClass != WindowWidthSizeClass.Compact,
+                            isOnline = isOnline,
+                            lastSync = lastSync,
+                            uiState = uiState,
+                            isSessionAuthorized = isSessionAuthorized,
+                            canReverse = isSessionAuthorized && role?.canReversePayment() == true,
+                            canManageStaff = isSessionAuthorized && role?.canManageStaff() == true,
+                            canManageDisputes = isSessionAuthorized && role?.canManageDisputes() == true,
+                            themeMode = themeMode,
+                            onThemeChange = adminVm::setTheme,
+                            onSwitchOrg = { newOrg ->
+                                adminVm.setActiveTenant(newOrg)
+                                authVm.switchOrganization(newOrg, requireStaffRole = true)
+                            },
+                            onSignOut = authVm::signOut,
+                            adminVm = adminVm
+                        )
+                    }
                 }
             }
         }
@@ -927,6 +1053,8 @@ private fun AdminShell(
                             onCreateOrganization = adminVm::createOrganization,
                             onCreateBranch = adminVm::createBranch,
                             onInviteOrUpdateStaff = adminVm::inviteOrUpdateStaff,
+                            onCreateStaffInvite = adminVm::createStaffInvitation,
+                            onDismissStaffInvite = adminVm::dismissStaffInvite,
                             onSignOut = onSignOut
                         )
                     }
@@ -1174,11 +1302,14 @@ private fun AdminSettingsScreen(
     onCreateOrganization: (String, String, String) -> Unit,
     onCreateBranch: (String, String, String, String) -> Unit,
     onInviteOrUpdateStaff: (String, String, StaffRole, String) -> Unit,
+    onCreateStaffInvite: (StaffRole, String, String, Int) -> Unit,
+    onDismissStaffInvite: () -> Unit,
     onSignOut: () -> Unit
 ) {
     var showOrgDialog by remember { mutableStateOf(false) }
     var showBranchDialog by remember { mutableStateOf(false) }
     var showStaffDialog by remember { mutableStateOf(false) }
+    var showStaffInviteDialog by remember { mutableStateOf(false) }
     var orgSwitchInput by remember(uiState.orgId) { mutableStateOf(uiState.orgId) }
 
     Column(
@@ -1237,8 +1368,19 @@ private fun AdminSettingsScreen(
                     uiState.staffMembers.forEach { member ->
                         Text("${member.displayName} • ${member.role.name} (${member.status})", style = MaterialTheme.typography.bodySmall)
                     }
-                    OutlinedButton(onClick = { showStaffDialog = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Add / Revoke Staff")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { showStaffInviteDialog = true }, modifier = Modifier.weight(1f)) {
+                            Text("Create Invite")
+                        }
+                        OutlinedButton(onClick = { showStaffDialog = true }, modifier = Modifier.weight(1f)) {
+                            Text("Update / Revoke")
+                        }
+                    }
+                    uiState.staffInviteCode?.let { code ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text("One-time invite code: $code", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        Text("Org ID: ${uiState.orgId} • Expires: ${uiState.staffInviteExpiresAt ?: "48h"}", style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = onDismissStaffInvite) { Text("Dismiss") }
                     }
                 }
             }
@@ -1343,6 +1485,35 @@ private fun AdminSettingsScreen(
                 }) { Text("Apply") }
             },
             dismissButton = { TextButton(onClick = { showStaffDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showStaffInviteDialog) {
+        var inviteEmail by remember { mutableStateOf("") }
+        var inviteName by remember { mutableStateOf("") }
+        var selectedRole by remember { mutableStateOf(StaffRole.SALES_EXECUTIVE) }
+        AlertDialog(
+            onDismissRequest = { showStaffInviteDialog = false },
+            title = { Text("Invite Staff Member") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = inviteName, onValueChange = { inviteName = it }, label = { Text("Staff Name") }, singleLine = true)
+                    OutlinedTextField(value = inviteEmail, onValueChange = { inviteEmail = it }, label = { Text("Restrict to Email (recommended)") }, singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(StaffRole.BRANCH_MANAGER, StaffRole.SALES_EXECUTIVE, StaffRole.ACCOUNTANT).forEach { r ->
+                            FilterChip(selected = selectedRole == r, onClick = { selectedRole = r }, label = { Text(r.name.take(5)) })
+                        }
+                    }
+                    Text("Generates a single-use expiring code (48h TTL). The staff member must verify their identity before joining.", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onCreateStaffInvite(selectedRole, inviteEmail, inviteName, 48)
+                    showStaffInviteDialog = false
+                }) { Text("Generate Code") }
+            },
+            dismissButton = { TextButton(onClick = { showStaffInviteDialog = false }) { Text("Cancel") } }
         )
     }
 }

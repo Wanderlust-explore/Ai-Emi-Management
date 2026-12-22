@@ -91,6 +91,34 @@ export function parseAndValidateQrInvitePayload(
   return { organizationId: org, inviteCode: code };
 }
 
+export function parseAndValidateStaffInvitePayload(
+  rawPayload: string
+): { organizationId: string; inviteCode: string } | null {
+  if (typeof rawPayload !== 'string') return null;
+  const trimmed = rawPayload.trim();
+  if (!trimmed.startsWith('emiguard://staff-invite?')) return null;
+
+  const query = trimmed.slice('emiguard://staff-invite?'.length);
+  const params = new Map<string, string>();
+  try {
+    for (const part of query.split('&')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const key = decodeURIComponent(part.slice(0, idx));
+      const val = decodeURIComponent(part.slice(idx + 1));
+      if (key !== 'org' && key !== 'code') return null;
+      params.set(key, val);
+    }
+  } catch {
+    return null;
+  }
+  const org = params.get('org') ?? '';
+  const code = (params.get('code') ?? '').toUpperCase();
+  if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(org)) return null;
+  if (!/^ST-[A-Z0-9]{8,40}$/.test(code)) return null;
+  return { organizationId: org, inviteCode: code };
+}
+
 export function assertVerifiedAuth(auth: AuthContext | null): AuthContext {
   if (!auth || !auth.uid) {
     throw new DomainError('unauthenticated', 'Authentication required');
@@ -156,33 +184,107 @@ export class EmiGuardBackendService {
     input: {
       organizationId: string;
       name: string;
+      ownerName?: string;
       gstin?: string;
       supportPhone: string;
       supportEmail: string;
       mainBranchName: string;
       mainBranchCode: string;
       address: string;
+      city?: string;
+      state?: string;
+      pinCode?: string;
+      upiId?: string;
+      shopLogoUrl?: string;
+      idempotencyKey?: string;
     }
-  ): Promise<{ organizationId: string; branchId: string }> {
+  ): Promise<{ organizationId: string; branchId: string; role: StaffRole; alreadyCreated: boolean }> {
     const auth = assertVerifiedAuth(authRaw);
-    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const orgId = assertValidId(input.organizationId.trim().toLowerCase(), 'organizationId');
+    if (orgId.length < 3 || orgId.length > 64) {
+      throw new DomainError('invalid-argument', 'Organization ID must be 3 to 64 characters');
+    }
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    const supportPhone = typeof input.supportPhone === 'string' ? input.supportPhone.trim() : '';
+    const supportEmail = typeof input.supportEmail === 'string' ? input.supportEmail.trim() : '';
+    const mainBranchName =
+      typeof input.mainBranchName === 'string' && input.mainBranchName.trim().length > 0
+        ? input.mainBranchName.trim()
+        : `${name} — Main Branch`;
+    const mainBranchCode =
+      typeof input.mainBranchCode === 'string' && input.mainBranchCode.trim().length > 0
+        ? input.mainBranchCode.trim().toUpperCase().slice(0, 16)
+        : 'MAIN';
+    const address = typeof input.address === 'string' ? input.address.trim() : '';
+    const ownerName =
+      typeof input.ownerName === 'string' && input.ownerName.trim().length > 0
+        ? input.ownerName.trim()
+        : (auth.displayName?.trim() || auth.email?.trim() || auth.phoneNumber || auth.uid);
+    const city = typeof input.city === 'string' ? input.city.trim() : '';
+    const state = typeof input.state === 'string' ? input.state.trim() : '';
+    const pinCode = typeof input.pinCode === 'string' ? input.pinCode.trim() : '';
+    const upiId = typeof input.upiId === 'string' ? input.upiId.trim() : '';
+    const shopLogoUrl = typeof input.shopLogoUrl === 'string' ? input.shopLogoUrl.trim() : '';
+    const idempotencyKey =
+      typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim().length > 0
+        ? input.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    if (name.length < 2 || name.length > 120) {
+      throw new DomainError('invalid-argument', 'Shop name must be between 2 and 120 characters');
+    }
+    if (pinCode && !/^\d{6}$/.test(pinCode)) {
+      throw new DomainError('invalid-argument', 'PIN code must be exactly 6 digits');
+    }
+    if (shopLogoUrl && !shopLogoUrl.startsWith('https://')) {
+      throw new DomainError('invalid-argument', 'Shop logo URL must use HTTPS');
+    }
     const now = this.store.nowIso();
 
     return this.store.runTransaction(async (tx) => {
+      // Strict read-before-write (ISS-023)
       const existingOrg = await tx.get(`organizations/${orgId}`);
+      const existingMembership = await tx.get(`organizations/${orgId}/staff_memberships/${auth.uid}`);
+      const branchId = `${orgId}-main`;
+
       if (existingOrg) {
-        throw new DomainError('already-exists', `Organization ${orgId} already exists`);
+        const sameOwner =
+          existingOrg.ownerUid === auth.uid &&
+          existingMembership?.role === 'OWNER' &&
+          existingMembership?.status === 'ACTIVE';
+        const sameRetry =
+          idempotencyKey !== null &&
+          existingOrg.idempotencyKey === idempotencyKey;
+        if (sameOwner && sameRetry) {
+          return {
+            organizationId: orgId,
+            branchId,
+            role: 'OWNER' as StaffRole,
+            alreadyCreated: true,
+          };
+        }
+        throw new DomainError(
+          'already-exists',
+          `Organization ${orgId} already exists. Please choose a unique shop ID.`
+        );
       }
 
-      const branchId = `${orgId}-main`;
       tx.set(`organizations/${orgId}`, {
         organizationId: orgId,
-        name: input.name.trim(),
+        name,
+        ownerUid: auth.uid,
+        ownerName,
         gstin: input.gstin?.trim() ?? '',
-        supportPhone: input.supportPhone.trim(),
-        supportEmail: input.supportEmail.trim(),
+        supportPhone,
+        supportEmail,
+        address,
+        city,
+        state,
+        pinCode,
+        shopLogoUrl,
+        idempotencyKey,
         status: 'ACTIVE',
-        schemaVersion: 1,
+        schemaVersion: 2,
         createdAt: now,
         updatedAt: now,
       });
@@ -190,9 +292,12 @@ export class EmiGuardBackendService {
       tx.set(`organizations/${orgId}/branches/${branchId}`, {
         branchId,
         organizationId: orgId,
-        name: input.mainBranchName.trim(),
-        code: input.mainBranchCode.trim().toUpperCase(),
-        address: input.address.trim(),
+        name: mainBranchName,
+        code: mainBranchCode,
+        address,
+        city,
+        state,
+        pinCode,
         active: true,
         createdAt: now,
       });
@@ -203,17 +308,33 @@ export class EmiGuardBackendService {
         role: 'OWNER' as StaffRole,
         branchIds: [branchId],
         status: 'ACTIVE',
-        displayName: auth.phoneNumber ?? auth.uid,
+        displayName: ownerName,
+        email: auth.email ?? null,
+        phone: auth.phoneNumber ?? null,
         createdAt: now,
+        updatedAt: now,
+      });
+
+      tx.set(`user_staff_links/${auth.uid}/tenants/${orgId}`, {
+        organizationId: orgId,
+        organizationName: name,
+        role: 'OWNER' as StaffRole,
+        branchIds: [branchId],
+        status: 'ACTIVE',
         updatedAt: now,
       });
 
       tx.set(`organizations/${orgId}/shop_settings/public`, {
         organizationId: orgId,
-        shopName: input.name.trim(),
-        shopAddress: input.address.trim(),
-        supportPhone: input.supportPhone.trim(),
-        supportEmail: input.supportEmail.trim(),
+        shopName: name,
+        shopAddress: address,
+        city,
+        state,
+        pinCode,
+        supportPhone,
+        supportEmail,
+        upiId,
+        shopLogoUrl,
         defaultInterestMethod: 'FLAT_RATE',
         defaultAnnualRateBps: 1200,
         defaultTenureMonths: 6,
@@ -230,9 +351,69 @@ export class EmiGuardBackendService {
         'ORGANIZATION_CREATED',
         'organization',
         orgId,
-        `Created organization ${input.name}`
+        `Created organization ${name} with initial OWNER ${auth.uid}`
       );
-      return { organizationId: orgId, branchId };
+      return { organizationId: orgId, branchId, role: 'OWNER' as StaffRole, alreadyCreated: false };
+    });
+  }
+
+  async getOnboardingStatus(
+    authRaw: AuthContext | null
+  ): Promise<{
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+    phoneNumber: string | null;
+    requiresShopSetup: boolean;
+    revokedOrganizationIds: string[];
+    activeOrganizations: Array<{
+      organizationId: string;
+      organizationName: string;
+      role: StaffRole;
+      branchIds: string[];
+      displayName: string;
+    }>;
+  }> {
+    const auth = assertVerifiedAuth(authRaw);
+    return this.store.runTransaction(async (tx) => {
+      const linkDocs = await tx.list(`user_staff_links/${auth.uid}/tenants`);
+      const activeOrganizations: Array<{
+        organizationId: string;
+        organizationName: string;
+        role: StaffRole;
+        branchIds: string[];
+        displayName: string;
+      }> = [];
+      const revokedOrganizationIds: string[] = [];
+
+      // Read all linked organizations and memberships before returning (strict read-only tx)
+      for (const link of linkDocs.slice(0, 50)) {
+        const orgId = link.id;
+        const org = await tx.get(`organizations/${orgId}`);
+        const mem = await tx.get(`organizations/${orgId}/staff_memberships/${auth.uid}`);
+        if (!org || org.status !== 'ACTIVE' || !mem) continue;
+        if (mem.status === 'ACTIVE') {
+          activeOrganizations.push({
+            organizationId: orgId,
+            organizationName: (org.name as string) ?? orgId,
+            role: mem.role as StaffRole,
+            branchIds: Array.isArray(mem.branchIds) ? (mem.branchIds as string[]) : [],
+            displayName: (mem.displayName as string) ?? auth.uid,
+          });
+        } else if (mem.status === 'REVOKED') {
+          revokedOrganizationIds.push(orgId);
+        }
+      }
+
+      return {
+        uid: auth.uid,
+        email: auth.email ?? null,
+        emailVerified: auth.emailVerified,
+        phoneNumber: auth.phoneNumber,
+        requiresShopSetup: activeOrganizations.length === 0,
+        revokedOrganizationIds,
+        activeOrganizations,
+      };
     });
   }
 
@@ -253,7 +434,14 @@ export class EmiGuardBackendService {
     const now = this.store.nowIso();
 
     return this.store.runTransaction(async (tx) => {
-      await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER']);
+      const caller = await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER']);
+      const org = await tx.get(`organizations/${orgId}`);
+      if (input.role === 'PLATFORM_ADMIN' && caller.role !== 'PLATFORM_ADMIN') {
+        throw new DomainError(
+          'permission-denied',
+          'Only a PLATFORM_ADMIN can grant the PLATFORM_ADMIN role'
+        );
+      }
       tx.set(`organizations/${orgId}/staff_memberships/${targetUid}`, {
         uid: targetUid,
         organizationId: orgId,
@@ -261,6 +449,14 @@ export class EmiGuardBackendService {
         branchIds: input.branchIds,
         status: input.status,
         displayName: input.displayName.trim(),
+        updatedAt: now,
+      });
+      tx.set(`user_staff_links/${targetUid}/tenants/${orgId}`, {
+        organizationId: orgId,
+        organizationName: (org?.name as string) ?? orgId,
+        role: input.role,
+        branchIds: input.branchIds,
+        status: input.status,
         updatedAt: now,
       });
       writeAuditLog(
@@ -275,6 +471,302 @@ export class EmiGuardBackendService {
       );
       return { uid: targetUid, role: input.role, status: input.status };
     });
+  }
+
+  async createStaffInvitation(
+    authRaw: AuthContext | null,
+    input: {
+      organizationId: string;
+      role: StaffRole;
+      branchIds: string[];
+      intendedEmail?: string;
+      intendedPhone?: string;
+      displayName?: string;
+      ttlHours?: number;
+    }
+  ): Promise<{
+    inviteCode: string;
+    inviteHash: string;
+    qrPayload: string;
+    expiresAt: string;
+    role: StaffRole;
+  }> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const allowedInviteRoles: StaffRole[] = [
+      'BRANCH_MANAGER',
+      'SALES_EXECUTIVE',
+      'COLLECTION_EXECUTIVE',
+      'ACCOUNTANT',
+      'AUDITOR',
+    ];
+    if (!allowedInviteRoles.includes(input.role)) {
+      throw new DomainError(
+        'permission-denied',
+        `Role ${input.role} cannot be assigned via staff invitation`
+      );
+    }
+    const intendedEmail =
+      typeof input.intendedEmail === 'string' && input.intendedEmail.trim().length > 0
+        ? input.intendedEmail.trim().toLowerCase()
+        : null;
+    const intendedPhone =
+      typeof input.intendedPhone === 'string' && input.intendedPhone.trim().length > 0
+        ? input.intendedPhone.trim()
+        : null;
+    const nowIso = this.store.nowIso();
+    const nowMs = Date.parse(nowIso);
+    const ttlHours = Math.min(Math.max(input.ttlHours ?? 48, 1), 168);
+    const expiresAt = new Date(nowMs + ttlHours * 3600 * 1000).toISOString();
+    const rawCode = `ST-${randomBytes(16).toString('hex').toUpperCase()}`;
+    const inviteHash = sha256Hex(rawCode);
+
+    return this.store.runTransaction(async (tx) => {
+      // Strict read-before-write
+      await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER']);
+      const org = await tx.get(`organizations/${orgId}`);
+      if (!org || org.status !== 'ACTIVE') {
+        throw new DomainError('not-found', 'Active organization not found');
+      }
+      const requestedBranches = Array.isArray(input.branchIds) ? input.branchIds : [];
+      const validatedBranches: string[] = [];
+      for (const bId of requestedBranches.slice(0, 20)) {
+        const cleanBranchId = assertValidId(bId, 'branchId');
+        const branch = await tx.get(`organizations/${orgId}/branches/${cleanBranchId}`);
+        if (!branch) {
+          throw new DomainError('not-found', `Branch ${cleanBranchId} not found in organization`);
+        }
+        validatedBranches.push(cleanBranchId);
+      }
+
+      tx.set(`organizations/${orgId}/staff_invitations/${inviteHash}`, {
+        inviteHash,
+        organizationId: orgId,
+        organizationName: (org.name as string) ?? orgId,
+        role: input.role,
+        branchIds: validatedBranches.length > 0 ? validatedBranches : [`${orgId}-main`],
+        displayName: (input.displayName ?? '').trim(),
+        intendedEmail,
+        intendedPhone,
+        status: 'ACTIVE',
+        expiresAt,
+        createdByUid: auth.uid,
+        createdAt: nowIso,
+        redeemedByUid: null,
+        redeemedAt: null,
+      });
+
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'STAFF_INVITE_CREATED',
+        'staff_invitation',
+        inviteHash.slice(0, 8),
+        `Created ${input.role} invitation (ref ${inviteHash.slice(0, 8)})`
+      );
+
+      return {
+        inviteCode: rawCode,
+        inviteHash,
+        qrPayload: `emiguard://staff-invite?org=${encodeURIComponent(orgId)}&code=${encodeURIComponent(rawCode)}`,
+        expiresAt,
+        role: input.role,
+      };
+    });
+  }
+
+  async revokeStaffInvitation(
+    authRaw: AuthContext | null,
+    input: { organizationId: string; inviteHash: string }
+  ): Promise<void> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const inviteHash = assertValidId(input.inviteHash, 'inviteHash');
+    const now = this.store.nowIso();
+
+    await this.store.runTransaction(async (tx) => {
+      await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER']);
+      const invite = await tx.get(`organizations/${orgId}/staff_invitations/${inviteHash}`);
+      if (!invite) throw new DomainError('not-found', 'Staff invitation not found');
+      tx.update(`organizations/${orgId}/staff_invitations/${inviteHash}`, {
+        status: 'REVOKED',
+        revokedAt: now,
+        revokedByUid: auth.uid,
+      });
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'STAFF_INVITE_REVOKED',
+        'staff_invitation',
+        inviteHash.slice(0, 8),
+        `Revoked staff invitation (ref ${inviteHash.slice(0, 8)})`
+      );
+    });
+  }
+
+  async acceptStaffInvitation(
+    authRaw: AuthContext | null,
+    input: { organizationId: string; inviteCode: string }
+  ): Promise<{ organizationId: string; organizationName: string; role: StaffRole; branchIds: string[] }> {
+    const auth = assertVerifiedAuth(authRaw);
+    let orgId = assertValidId(input.organizationId, 'organizationId');
+    let normalizedCode = (input.inviteCode ?? '').trim();
+    if (normalizedCode.startsWith('emiguard://')) {
+      const parsed = parseAndValidateStaffInvitePayload(normalizedCode);
+      if (!parsed) {
+        throw new DomainError('invalid-argument', 'Invalid or unsafe staff invitation URI');
+      }
+      if (parsed.organizationId !== orgId) {
+        throw new DomainError('permission-denied', 'Staff invitation belongs to a different organization');
+      }
+      orgId = parsed.organizationId;
+      normalizedCode = parsed.inviteCode;
+    } else {
+      normalizedCode = normalizedCode.toUpperCase();
+    }
+    if (!/^ST-[A-Z0-9]{8,40}$/.test(normalizedCode)) {
+      throw new DomainError('invalid-argument', 'Invalid staff invitation code format (expected ST-...)');
+    }
+
+    const inviteHash = sha256Hex(normalizedCode);
+    const now = this.store.nowIso();
+    const nowMs = Date.parse(now);
+    const rateLimitPath = `organizations/${orgId}/staff_invitation_rate_limits/${sha256Hex(auth.uid).slice(0, 32)}`;
+    const WINDOW_MS = 15 * 60 * 1000;
+    const MAX_FAILED_ATTEMPTS = 5;
+
+    const outcome = await this.store.runTransaction(
+      async (tx): Promise<
+        | { ok: true; organizationId: string; organizationName: string; role: StaffRole; branchIds: string[] }
+        | { ok: false; code: DomainError['code']; message: string }
+      > => {
+        // Strict read-before-write
+        const rateDoc = await tx.get(rateLimitPath);
+        const invite = await tx.get(`organizations/${orgId}/staff_invitations/${inviteHash}`);
+        const org = await tx.get(`organizations/${orgId}`);
+        const existingMember = await tx.get(`organizations/${orgId}/staff_memberships/${auth.uid}`);
+
+        const windowStart =
+          typeof rateDoc?.windowStartMs === 'number' ? rateDoc.windowStartMs : nowMs;
+        const inWindow = nowMs - windowStart < WINDOW_MS;
+        const attempts = inWindow ? Number(rateDoc?.failedAttempts ?? 0) : 0;
+
+        if (attempts >= MAX_FAILED_ATTEMPTS) {
+          return {
+            ok: false,
+            code: 'resource-exhausted',
+            message: 'Too many invalid staff invite attempts. Please wait 15 minutes.',
+          };
+        }
+
+        const recordFailure = (code: DomainError['code'], message: string) => {
+          tx.set(rateLimitPath, {
+            uidHash: sha256Hex(auth.uid).slice(0, 16),
+            organizationId: orgId,
+            windowStartMs: inWindow ? windowStart : nowMs,
+            failedAttempts: attempts + 1,
+            updatedAt: now,
+          });
+          return { ok: false as const, code, message };
+        };
+
+        if (!invite || invite.organizationId !== orgId || !org || org.status !== 'ACTIVE') {
+          return recordFailure('not-found', 'Invalid or unavailable staff invitation');
+        }
+        if (invite.status !== 'ACTIVE') {
+          return recordFailure('failed-precondition', `Staff invitation is ${String(invite.status)}`);
+        }
+        if (Date.parse(invite.expiresAt as string) < nowMs) {
+          tx.update(`organizations/${orgId}/staff_invitations/${inviteHash}`, { status: 'EXPIRED' });
+          return recordFailure('failed-precondition', 'Staff invitation has expired');
+        }
+        if (existingMember?.status === 'REVOKED') {
+          return recordFailure(
+            'permission-denied',
+            'Your previous access to this shop was revoked. Contact the owner.'
+          );
+        }
+        const intendedEmail = typeof invite.intendedEmail === 'string' ? invite.intendedEmail : null;
+        if (intendedEmail && (auth.email ?? '').trim().toLowerCase() !== intendedEmail) {
+          return recordFailure('permission-denied', 'This staff invitation is restricted to another email address');
+        }
+        const intendedPhone = typeof invite.intendedPhone === 'string' ? invite.intendedPhone : null;
+        if (intendedPhone && (auth.phoneNumber ?? '').trim() !== intendedPhone) {
+          return recordFailure('permission-denied', 'This staff invitation is restricted to another phone number');
+        }
+
+        const role = invite.role as StaffRole;
+        const branchIds = Array.isArray(invite.branchIds) ? (invite.branchIds as string[]) : [`${orgId}-main`];
+        const displayName =
+          (typeof invite.displayName === 'string' && invite.displayName.trim().length > 0
+            ? invite.displayName.trim()
+            : null) ??
+          auth.displayName?.trim() ??
+          auth.email ??
+          auth.phoneNumber ??
+          auth.uid;
+
+        tx.delete(rateLimitPath);
+        tx.update(`organizations/${orgId}/staff_invitations/${inviteHash}`, {
+          status: 'REDEEMED',
+          redeemedByUid: auth.uid,
+          redeemedAt: now,
+        });
+        tx.set(`organizations/${orgId}/staff_memberships/${auth.uid}`, {
+          uid: auth.uid,
+          organizationId: orgId,
+          role,
+          branchIds,
+          status: 'ACTIVE',
+          displayName,
+          email: auth.email ?? null,
+          phone: auth.phoneNumber ?? null,
+          invitedByUid: invite.createdByUid ?? null,
+          createdAt: now,
+          updatedAt: now,
+        });
+        tx.set(`user_staff_links/${auth.uid}/tenants/${orgId}`, {
+          organizationId: orgId,
+          organizationName: (org.name as string) ?? orgId,
+          role,
+          branchIds,
+          status: 'ACTIVE',
+          updatedAt: now,
+        });
+        writeAuditLog(
+          tx,
+          this.store,
+          orgId,
+          auth.uid,
+          'STAFF_INVITE_ACCEPTED',
+          'staff_membership',
+          auth.uid,
+          `Accepted ${role} invite ref ${inviteHash.slice(0, 8)}`
+        );
+
+        return {
+          ok: true,
+          organizationId: orgId,
+          organizationName: (org.name as string) ?? orgId,
+          role,
+          branchIds,
+        };
+      }
+    );
+
+    if (!outcome.ok) {
+      throw new DomainError(outcome.code, outcome.message);
+    }
+    return {
+      organizationId: outcome.organizationId,
+      organizationName: outcome.organizationName,
+      role: outcome.role,
+      branchIds: outcome.branchIds,
+    };
   }
 
   async createCustomer(

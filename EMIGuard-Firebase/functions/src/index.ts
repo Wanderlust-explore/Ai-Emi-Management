@@ -92,6 +92,8 @@ function toAuth(req: CallableRequest<unknown>): AuthContext | null {
     emailVerified: Boolean(req.auth.token.email_verified),
     phoneNumber:
       typeof req.auth.token.phone_number === 'string' ? req.auth.token.phone_number : null,
+    email: typeof req.auth.token.email === 'string' ? req.auth.token.email : null,
+    displayName: typeof req.auth.token.name === 'string' ? req.auth.token.name : null,
   };
 }
 
@@ -149,6 +151,48 @@ export const inviteOrUpdateStaff = onCall(CALLABLE_SECURITY_OPTIONS, async (req)
     return await service.inviteOrUpdateStaff(
       toAuth(req),
       assertObjectPayload(req.data) as Parameters<typeof service.inviteOrUpdateStaff>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const getOnboardingStatus = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.getOnboardingStatus(toAuth(req));
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const createStaffInvitation = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.createStaffInvitation(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createStaffInvitation>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const revokeStaffInvitation = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    await service.revokeStaffInvitation(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.revokeStaffInvitation>[1]
+    );
+    return { ok: true };
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const acceptStaffInvitation = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.acceptStaffInvitation(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.acceptStaffInvitation>[1]
     );
   } catch (err) {
     handleError(err);

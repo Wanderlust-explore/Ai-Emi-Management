@@ -148,6 +148,13 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Staff lookup index mapping staff uid -> authorized orgIds (written only by Cloud Functions)
+    match /user_staff_links/{userId}/tenants/{orgId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(orgId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow write: if false;
+    }
+
     // --- Organization Tenant Scope ---
     match /organizations/{orgId} {
       allow get: if isValidId(orgId) && isActiveStaff(orgId);
@@ -400,6 +407,14 @@ service cloud.firestore {
       }
 
       match /invitation_rate_limits/{bucketId} {
+        allow read, write: if false;
+      }
+
+      match /staff_invitations/{inviteHash} {
+        allow read, write: if false;
+      }
+
+      match /staff_invitation_rate_limits/{bucketId} {
         allow read, write: if false;
       }
 

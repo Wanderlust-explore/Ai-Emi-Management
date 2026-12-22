@@ -1739,3 +1739,249 @@ describe('Phase 7 Financial Integrity & Edge-Case Verification Suite', () => {
   });
 });
 
+describe('P0 Onboarding Bootstrap & Staff Invitation Security Suite', () => {
+  it('supports brand-new owner onboarding -> idempotent retry -> duplicate block -> staff invite lifecycle -> revocation', async () => {
+    const store = new InMemoryTransactionalStore();
+    store.setClock('2027-07-01T09:00:00.000Z');
+    const svc = new EmiGuardBackendService(store);
+
+    const newOwner: AuthContext = {
+      uid: 'uid-new-owner-1',
+      emailVerified: true,
+      phoneNumber: '+919900011122',
+      email: 'owner@patelmobiles.example',
+      displayName: 'Amit Patel',
+    };
+    const otherUser: AuthContext = {
+      uid: 'uid-other-user',
+      emailVerified: true,
+      phoneNumber: '+919900033344',
+      email: 'stranger@other.example',
+      displayName: 'Other User',
+    };
+    const invitedStaff: AuthContext = {
+      uid: 'uid-sales-invitee',
+      emailVerified: true,
+      phoneNumber: null,
+      email: 'sales@patelmobiles.example',
+      displayName: 'Neha Sales',
+    };
+    const unverifiedUser: AuthContext = {
+      uid: 'uid-unverified',
+      emailVerified: false,
+      phoneNumber: null,
+      email: 'unverified@example.com',
+    };
+
+    // 1. Unverified user rejected immediately
+    await assert.rejects(
+      svc.getOnboardingStatus(unverifiedUser),
+      /Verified email or phone number required/
+    );
+
+    // 2. Brand-new verified owner requires shop setup (no deadlock)
+    const before = await svc.getOnboardingStatus(newOwner);
+    assert.equal(before.requiresShopSetup, true);
+    assert.equal(before.activeOrganizations.length, 0);
+
+    // 3. Invalid PIN code rejected
+    await assert.rejects(
+      svc.createOrganization(newOwner, {
+        organizationId: 'patel-mobiles',
+        name: 'Patel Mobiles',
+        ownerName: 'Amit Patel',
+        supportPhone: '+919900011122',
+        supportEmail: 'owner@patelmobiles.example',
+        mainBranchName: 'Main Showroom',
+        mainBranchCode: 'MAIN',
+        address: 'Station Road',
+        city: 'Surat',
+        state: 'Gujarat',
+        pinCode: '3950',
+        idempotencyKey: 'org-key-1',
+      }),
+      /PIN code must be exactly 6 digits/
+    );
+
+    // 4. Atomic shop creation + OWNER membership + user_staff_links
+    const created = await svc.createOrganization(newOwner, {
+      organizationId: 'patel-mobiles',
+      name: 'Patel Mobiles',
+      ownerName: 'Amit Patel',
+      gstin: '24AAAAA0000A1Z5',
+      supportPhone: '+919900011122',
+      supportEmail: 'owner@patelmobiles.example',
+      mainBranchName: 'Main Showroom',
+      mainBranchCode: 'MAIN',
+      address: 'Station Road',
+      city: 'Surat',
+      state: 'Gujarat',
+      pinCode: '395003',
+      upiId: 'patelmobiles@upi',
+      idempotencyKey: 'org-key-1',
+    });
+    assert.equal(created.organizationId, 'patel-mobiles');
+    assert.equal(created.branchId, 'patel-mobiles-main');
+    assert.equal(created.role, 'OWNER');
+    assert.equal(created.alreadyCreated, false);
+
+    // 5. Idempotent retry returns same OWNER org without error
+    const retry = await svc.createOrganization(newOwner, {
+      organizationId: 'patel-mobiles',
+      name: 'Patel Mobiles',
+      ownerName: 'Amit Patel',
+      supportPhone: '+919900011122',
+      supportEmail: 'owner@patelmobiles.example',
+      mainBranchName: 'Main Showroom',
+      mainBranchCode: 'MAIN',
+      address: 'Station Road',
+      idempotencyKey: 'org-key-1',
+    });
+    assert.equal(retry.alreadyCreated, true);
+
+    // 6. Another user CANNOT hijack or recreate the same org ID
+    await assert.rejects(
+      svc.createOrganization(otherUser, {
+        organizationId: 'patel-mobiles',
+        name: 'Fake Patel Mobiles',
+        supportPhone: '+919900033344',
+        supportEmail: 'stranger@other.example',
+        mainBranchName: 'Fake',
+        mainBranchCode: 'FAKE',
+        address: 'Nowhere',
+      }),
+      /already exists/
+    );
+
+    // 7. Onboarding status now discovers the newly created org cleanly
+    const after = await svc.getOnboardingStatus(newOwner);
+    assert.equal(after.requiresShopSetup, false);
+    assert.equal(after.activeOrganizations.length, 1);
+    assert.equal(after.activeOrganizations[0].role, 'OWNER');
+
+    // 8. Owner cannot invite OWNER or PLATFORM_ADMIN via invite token
+    await assert.rejects(
+      svc.createStaffInvitation(newOwner, {
+        organizationId: 'patel-mobiles',
+        role: 'OWNER',
+        branchIds: ['patel-mobiles-main'],
+      }),
+      /cannot be assigned via staff invitation/
+    );
+
+    // 9. Owner cannot escalate someone to PLATFORM_ADMIN
+    await assert.rejects(
+      svc.inviteOrUpdateStaff(newOwner, {
+        organizationId: 'patel-mobiles',
+        targetUid: otherUser.uid,
+        role: 'PLATFORM_ADMIN',
+        branchIds: ['patel-mobiles-main'],
+        status: 'ACTIVE',
+        displayName: 'Hack',
+      }),
+      /PLATFORM_ADMIN/
+    );
+
+    // 10. Create email-bound staff invitation (48h TTL)
+    const invite = await svc.createStaffInvitation(newOwner, {
+      organizationId: 'patel-mobiles',
+      role: 'SALES_EXECUTIVE',
+      branchIds: ['patel-mobiles-main'],
+      intendedEmail: 'sales@patelmobiles.example',
+      displayName: 'Neha Sales',
+      ttlHours: 48,
+    });
+    assert.match(invite.inviteCode, /^ST-[A-F0-9]{32}$/);
+
+    // 11. Wrong email rejected
+    await assert.rejects(
+      svc.acceptStaffInvitation(otherUser, {
+        organizationId: 'patel-mobiles',
+        inviteCode: invite.inviteCode,
+      }),
+      /restricted to another email/
+    );
+
+    // 12. Wrong organization rejected (cross-tenant)
+    await assert.rejects(
+      svc.acceptStaffInvitation(invitedStaff, {
+        organizationId: 'other-org',
+        inviteCode: invite.qrPayload,
+      }),
+      /different organization/
+    );
+
+    // 13. Valid staff accepts invite via QR payload -> becomes ACTIVE
+    const accepted = await svc.acceptStaffInvitation(invitedStaff, {
+      organizationId: 'patel-mobiles',
+      inviteCode: invite.qrPayload,
+    });
+    assert.equal(accepted.role, 'SALES_EXECUTIVE');
+    const staffStatus = await svc.getOnboardingStatus(invitedStaff);
+    assert.equal(staffStatus.requiresShopSetup, false);
+    assert.equal(staffStatus.activeOrganizations[0].organizationId, 'patel-mobiles');
+
+    // 14. Duplicate redemption rejected
+    await assert.rejects(
+      svc.acceptStaffInvitation(invitedStaff, {
+        organizationId: 'patel-mobiles',
+        inviteCode: invite.inviteCode,
+      }),
+      /REDEEMED/
+    );
+
+    // 15. Expired invite rejected
+    const expInv = await svc.createStaffInvitation(newOwner, {
+      organizationId: 'patel-mobiles',
+      role: 'ACCOUNTANT',
+      branchIds: ['patel-mobiles-main'],
+      ttlHours: 1,
+    });
+    store.setClock('2027-07-02T00:00:00.000Z');
+    await assert.rejects(
+      svc.acceptStaffInvitation(otherUser, {
+        organizationId: 'patel-mobiles',
+        inviteCode: expInv.inviteCode,
+      }),
+      /expired/
+    );
+
+    // 16. Revoked invite rejected
+    const revInv = await svc.createStaffInvitation(newOwner, {
+      organizationId: 'patel-mobiles',
+      role: 'AUDITOR',
+      branchIds: ['patel-mobiles-main'],
+      ttlHours: 24,
+    });
+    await svc.revokeStaffInvitation(newOwner, {
+      organizationId: 'patel-mobiles',
+      inviteHash: revInv.inviteHash,
+    });
+    await assert.rejects(
+      svc.acceptStaffInvitation(otherUser, {
+        organizationId: 'patel-mobiles',
+        inviteCode: revInv.inviteCode,
+      }),
+      /REVOKED/
+    );
+
+    // 17. Revoking active staff updates user_staff_links and surfaces in revokedOrganizationIds
+    await svc.inviteOrUpdateStaff(newOwner, {
+      organizationId: 'patel-mobiles',
+      targetUid: invitedStaff.uid,
+      role: 'SALES_EXECUTIVE',
+      branchIds: ['patel-mobiles-main'],
+      status: 'REVOKED',
+      displayName: 'Neha Sales',
+    });
+    const afterRevoke = await svc.getOnboardingStatus(invitedStaff);
+    assert.equal(afterRevoke.requiresShopSetup, true);
+    assert.deepEqual(afterRevoke.revokedOrganizationIds, ['patel-mobiles']);
+    await assert.rejects(
+      svc.validateStaffSession(invitedStaff, { organizationId: 'patel-mobiles' }),
+      /revoked or inactive/
+    );
+  });
+});
+
+

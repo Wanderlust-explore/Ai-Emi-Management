@@ -108,6 +108,8 @@ export interface AuthContext {
   uid: string;
   emailVerified: boolean;
   phoneNumber: string | null;
+  email?: string | null;
+  displayName?: string | null;
 }
 
 export class DomainError extends Error {

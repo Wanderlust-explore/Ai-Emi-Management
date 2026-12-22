@@ -735,21 +735,47 @@ class EmiGuardFirebaseGateway @Inject constructor(
         payload = hashMapOf("organizationId" to orgId)
     )
 
+    suspend fun callGetOnboardingStatus(): AppResult<Map<String, Any?>> = callFunction(
+        name = "getOnboardingStatus",
+        payload = hashMapOf()
+    )
+
     suspend fun callCreateOrganization(
         organizationId: String,
         name: String,
         gstin: String = "",
         supportPhone: String = "",
-        supportEmail: String = ""
+        supportEmail: String = "",
+        ownerName: String = "",
+        mainBranchName: String = "",
+        mainBranchCode: String = "MAIN",
+        address: String = "",
+        city: String = "",
+        state: String = "",
+        pinCode: String = "",
+        upiId: String = "",
+        shopLogoUrl: String = "",
+        idempotencyKey: String? = null
     ): AppResult<Map<String, Any?>> = callFunction(
         name = "createOrganization",
-        payload = hashMapOf(
+        payload = hashMapOf<String, Any?>(
             "organizationId" to organizationId,
             "name" to name,
+            "ownerName" to ownerName,
             "gstin" to gstin,
             "supportPhone" to supportPhone,
-            "supportEmail" to supportEmail
-        )
+            "supportEmail" to supportEmail,
+            "mainBranchName" to mainBranchName.ifBlank { "$name — Main Branch" },
+            "mainBranchCode" to mainBranchCode.ifBlank { "MAIN" },
+            "address" to address,
+            "city" to city,
+            "state" to state,
+            "pinCode" to pinCode,
+            "upiId" to upiId,
+            "shopLogoUrl" to shopLogoUrl
+        ).apply {
+            if (!idempotencyKey.isNullOrBlank()) put("idempotencyKey", idempotencyKey)
+        }
     )
 
     suspend fun callCreateBranch(
@@ -785,6 +811,50 @@ class EmiGuardFirebaseGateway @Inject constructor(
             "status" to status,
             "displayName" to displayName,
             "branchIds" to branchIds
+        )
+    )
+
+    suspend fun callCreateStaffInvitation(
+        orgId: String,
+        role: StaffRole,
+        branchIds: List<String>,
+        intendedEmail: String = "",
+        intendedPhone: String = "",
+        displayName: String = "",
+        ttlHours: Int = 48
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "createStaffInvitation",
+        payload = hashMapOf<String, Any?>(
+            "organizationId" to orgId,
+            "role" to role.name,
+            "branchIds" to branchIds,
+            "displayName" to displayName,
+            "ttlHours" to ttlHours
+        ).apply {
+            if (intendedEmail.isNotBlank()) put("intendedEmail", intendedEmail.trim())
+            if (intendedPhone.isNotBlank()) put("intendedPhone", intendedPhone.trim())
+        }
+    )
+
+    suspend fun callRevokeStaffInvitation(
+        orgId: String,
+        inviteHash: String
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "revokeStaffInvitation",
+        payload = hashMapOf(
+            "organizationId" to orgId,
+            "inviteHash" to inviteHash
+        )
+    )
+
+    suspend fun callAcceptStaffInvitation(
+        orgId: String,
+        inviteCode: String
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "acceptStaffInvitation",
+        payload = hashMapOf(
+            "organizationId" to orgId,
+            "inviteCode" to inviteCode
         )
     )
 

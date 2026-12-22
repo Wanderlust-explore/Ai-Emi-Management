@@ -98,6 +98,8 @@ import `in`.emiguard.core.model.UserTenantLink
 import `in`.emiguard.core.network.NetworkMonitor
 import `in`.emiguard.core.security.DeviceRestrictionPolicy
 import `in`.emiguard.feature.auth.AuthViewModel
+import `in`.emiguard.feature.auth.EmailVerificationScreen
+import `in`.emiguard.feature.auth.SessionVerificationStatus
 import `in`.emiguard.feature.auth.SignInScreen
 import `in`.emiguard.feature.notifications.NotificationChannels
 import `in`.emiguard.feature.notifications.NotificationPreferencesCard
@@ -434,19 +436,35 @@ class CustomerMainActivity : ComponentActivity() {
             }
 
             EmiGuardTheme(themeMode = themeMode) {
-                if (!authState.isSignedIn || !authState.pendingInviteCode.isNullOrBlank()) {
-                    SignInScreen(
-                        appTitle = "EMIGuard",
-                        subtitle = stringResource(R.string.customer_subtitle),
-                        uiState = authState,
-                        showCustomerOnboarding = true,
-                        onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = false) },
-                        onForgotPassword = authVm::sendPasswordReset,
-                        onRedeemInvite = authVm::redeemCustomerInvite,
-                        onSendPhoneOtp = sendPhoneOtp,
-                        onVerifyPhoneOtp = { code -> authVm.verifyOtpCode(code, requireStaffRole = false) }
-                    )
-                } else {
+                when {
+                    authState.isSignedIn && authState.verificationStatus == SessionVerificationStatus.EMAIL_VERIFICATION_REQUIRED -> {
+                        EmailVerificationScreen(
+                            email = authState.userEmail,
+                            isLoading = authState.isLoading,
+                            errorMessage = authState.errorMessage,
+                            infoMessage = authState.infoMessage,
+                            onCheckVerified = { authVm.checkEmailVerifiedAndProceed(requireStaffRole = false) },
+                            onResendEmail = authVm::resendVerificationEmail,
+                            onSignOut = authVm::signOut
+                        )
+                    }
+                    !authState.isSignedIn || !authState.pendingInviteCode.isNullOrBlank() -> {
+                        SignInScreen(
+                            appTitle = "EMIGuard",
+                            subtitle = stringResource(R.string.customer_subtitle),
+                            uiState = authState,
+                            showCustomerOnboarding = true,
+                            onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = false) },
+                            onEmailRegister = { n, e, p, c ->
+                                authVm.registerWithEmail(n, e, p, c, requireStaffRole = false)
+                            },
+                            onForgotPassword = authVm::sendPasswordReset,
+                            onRedeemInvite = authVm::redeemCustomerInvite,
+                            onSendPhoneOtp = sendPhoneOtp,
+                            onVerifyPhoneOtp = { code -> authVm.verifyOtpCode(code, requireStaffRole = false) }
+                        )
+                    }
+                    else -> {
                     LaunchedEffect(authState.userUid, authState.activeOrgId) {
                         authState.userUid?.let { uid ->
                             authVm.verifyCurrentSession(requireStaffRole = false, orgId = authState.activeOrgId)
@@ -573,6 +591,7 @@ class CustomerMainActivity : ComponentActivity() {
                         } else {
                             Box(modifier = Modifier.fillMaxSize().padding(padding)) { tabContent() }
                         }
+                    }
                     }
                 }
             }

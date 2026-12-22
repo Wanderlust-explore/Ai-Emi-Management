@@ -116,6 +116,7 @@ class UserPreferencesRepository @Inject constructor(
     private val activeOrgKey = stringPreferencesKey("active_org_id")
     private val activeBranchKey = stringPreferencesKey("active_branch_id")
     private val lastSyncKey = stringPreferencesKey("last_sync_iso")
+    private val onboardingDraftKey = stringPreferencesKey("shop_onboarding_draft_json")
 
     val themeMode: Flow<ThemeMode> = context.prefsDataStore.data.map { prefs ->
         runCatching { ThemeMode.valueOf(prefs[themeKey] ?: ThemeMode.SYSTEM.name) }
@@ -147,6 +148,10 @@ class UserPreferencesRepository @Inject constructor(
         prefs[lastSyncKey] ?: "Never"
     }
 
+    val onboardingDraftJson: Flow<String> = context.prefsDataStore.data.map { prefs ->
+        prefs[onboardingDraftKey] ?: ""
+    }
+
     suspend fun setThemeMode(mode: ThemeMode) {
         context.prefsDataStore.edit { it[themeKey] = mode.name }
     }
@@ -172,6 +177,14 @@ class UserPreferencesRepository @Inject constructor(
 
     suspend fun updateLastSync(iso: String) {
         context.prefsDataStore.edit { it[lastSyncKey] = iso }
+    }
+
+    suspend fun setOnboardingDraftJson(json: String) {
+        context.prefsDataStore.edit { it[onboardingDraftKey] = json }
+    }
+
+    suspend fun clearOnboardingDraft() {
+        context.prefsDataStore.edit { it.remove(onboardingDraftKey) }
     }
 }
 
