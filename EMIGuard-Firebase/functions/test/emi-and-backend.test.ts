@@ -1566,4 +1566,176 @@ describe('Phase 7 Financial Integrity & Edge-Case Verification Suite', () => {
     assert.equal(agrFinal?.outstandingPaise, 1590000);
     assert.equal(agrFinal?.totalPaidPaise, 0);
   });
+
+  it('executes exact P0 Shivam Electronics / Rahul Demo / Samsung Galaxy A55 lifecycle with expired & concurrent QR security and cross-day reversal', async () => {
+    const store = new InMemoryTransactionalStore('2027-06-01T09:00:00.000Z');
+    const svc = new EmiGuardBackendService(store);
+    const adminAuth: AuthContext = { uid: 'p0-admin', emailVerified: true, phoneNumber: '+919900880001' };
+    const rahulAuth: AuthContext = { uid: 'p0-rahul', emailVerified: true, phoneNumber: '+919800880001' };
+    const rivalCustAuth: AuthContext = { uid: 'p0-other-cust', emailVerified: true, phoneNumber: '+919800880002' };
+    const ORG = 'shivam-electronics';
+
+    const { branchId } = await svc.createOrganization(adminAuth, {
+      organizationId: ORG,
+      name: 'Shivam Electronics',
+      gstin: '24ABCDE1234F1Z5',
+      supportPhone: '+919900880001',
+      supportEmail: 'support@shivamelectronics.in',
+      mainBranchName: 'Main Showroom',
+      mainBranchCode: 'MAIN',
+      address: 'Surat, Gujarat',
+    });
+
+    const { customerId } = await svc.createCustomer(adminAuth, {
+      organizationId: ORG,
+      branchId,
+      fullName: 'Rahul Demo',
+      phone: '+919800880001',
+      address: 'Ring Road, Surat',
+      consentGiven: true,
+    });
+
+    const { deviceId } = await svc.registerProductAndDevice(adminAuth, {
+      organizationId: ORG,
+      branchId,
+      productId: 'prod-samsung-a55',
+      category: 'SMARTPHONE',
+      brand: 'Samsung',
+      modelName: 'Galaxy A55',
+      purchasePricePaise: 1750000,
+      sellingPricePaise: 2000000,
+      imei1: '358899001122334',
+    });
+
+    const sale = await svc.createSaleAtomic(adminAuth, {
+      organizationId: ORG,
+      branchId,
+      customerId,
+      deviceId,
+      agreementNumber: 'SE-A55-0001',
+      downPaymentPaise: 500000,
+      annualRateBps: 1200,
+      tenureMonths: 6,
+      processingFeePaise: 0,
+      method: 'FLAT_RATE',
+      firstDueDate: '2027-07-01',
+      roundToRupee: true,
+      idempotencyKey: 'p0-rahul-sale-1',
+      customerConsentAccepted: true,
+      kfsAccepted: true,
+    });
+
+    // Exact acceptance numbers
+    assert.equal(sale.totalInterestPaise, 90000);     // ₹900
+    assert.equal(sale.totalRepaymentPaise, 1590000);  // ₹15,900
+    assert.equal(sale.regularInstallmentPaise, 265000); // ₹2,650
+    const savedAgr = store.snapshotDoc(`organizations/${ORG}/agreements/${sale.agreementId}`);
+    assert.equal(savedAgr?.principalPaise, 1500000);  // ₹15,000
+    assert.equal(
+      ((savedAgr?.downPaymentPaise as number) ?? 0) +
+        ((savedAgr?.totalRepaymentPaise as number) ?? 0) +
+        ((savedAgr?.processingFeePaise as number) ?? 0),
+      2090000
+    ); // ₹20,900 incl. down payment
+    assert.equal(savedAgr?.linkedUserId, null); // Account linking pending until QR redeemed
+
+    // Expired invitation test (TTL = 1 hour, advance clock by 2 hours)
+    const expInvite = await svc.createCustomerInvitation(adminAuth, {
+      organizationId: ORG,
+      customerId,
+      agreementId: sale.agreementId,
+      ttlHours: 1,
+    });
+    store.setClock('2027-06-01T11:30:00.000Z');
+    await assert.rejects(
+      svc.redeemCustomerInvitation(rahulAuth, {
+        organizationId: ORG,
+        inviteCode: expInvite.qrPayload,
+        acceptedAgreementAndPrivacy: true,
+      }),
+      /expired/i
+    );
+
+    // Valid invite redeemed concurrently by Rahul and another customer -> strictly 1 wins
+    const liveInvite = await svc.createCustomerInvitation(adminAuth, {
+      organizationId: ORG,
+      customerId,
+      agreementId: sale.agreementId,
+      ttlHours: 24,
+    });
+    const race = await Promise.allSettled([
+      svc.redeemCustomerInvitation(rahulAuth, {
+        organizationId: ORG,
+        inviteCode: liveInvite.qrPayload,
+        acceptedAgreementAndPrivacy: true,
+      }),
+      svc.redeemCustomerInvitation(rivalCustAuth, {
+        organizationId: ORG,
+        inviteCode: liveInvite.qrPayload,
+        acceptedAgreementAndPrivacy: true,
+      }),
+    ]);
+    assert.equal(race.filter((r) => r.status === 'fulfilled').length, 1);
+    assert.equal(race.filter((r) => r.status === 'rejected').length, 1);
+
+    // Verify account linking is recorded separately from authorized financing enrollment
+    const linkedAgr = store.snapshotDoc(`organizations/${ORG}/agreements/${sale.agreementId}`);
+    assert.ok(typeof linkedAgr?.linkedUserId === 'string');
+    const prov = store.snapshotDoc(`organizations/${ORG}/financing_provider_records/prov_${sale.agreementId}`);
+    assert.equal(prov?.mode, 'SIMULATED_ONLY');
+    assert.equal(prov?.realRestrictionsEnabled, false);
+
+    // Unauthorized customer mutation blocked
+    await assert.rejects(
+      svc.recordPayment(rahulAuth, {
+        organizationId: ORG,
+        agreementId: sale.agreementId,
+        amountPaise: 265000,
+        method: 'CASH',
+        idempotencyKey: 'unauth-cust-pay',
+      }),
+      /Active staff membership required/
+    );
+
+    // Day 1 partial payment (₹2,650)
+    store.setClock('2027-06-02T10:00:00.000Z');
+    const p1 = await svc.recordPayment(adminAuth, {
+      organizationId: ORG,
+      agreementId: sale.agreementId,
+      amountPaise: 265000,
+      method: 'CASH',
+      idempotencyKey: 'p0-pay-1',
+    });
+    assert.equal(p1.newOutstandingPaise, 1325000); // ₹13,250
+
+    // Day 2 cross-day reversal decrements Day 1 totalCollectedPaise & logs Day 2 reversalPaise
+    store.setClock('2027-06-03T10:00:00.000Z');
+    await svc.reversePayment(adminAuth, {
+      organizationId: ORG,
+      paymentId: p1.paymentId,
+      reason: 'Cross-day cash slip adjustment',
+      idempotencyKey: 'p0-rev-1',
+    });
+    const day1Summary = store.snapshotDoc(`organizations/${ORG}/daily_collection_summaries/2027-06-02`);
+    const day2Summary = store.snapshotDoc(`organizations/${ORG}/daily_collection_summaries/2027-06-03`);
+    assert.equal(day1Summary?.totalCollectedPaise, 0);
+    assert.equal(day1Summary?.paymentCount, 0);
+    assert.equal(day2Summary?.reversalPaise, 265000);
+
+    // Final full repayment completes agreement and releases simulated provider status
+    const finalPay = await svc.recordPayment(adminAuth, {
+      organizationId: ORG,
+      agreementId: sale.agreementId,
+      amountPaise: 1590000,
+      method: 'BANK_TRANSFER',
+      referenceNumber: 'NEFT-A55-FINAL',
+      idempotencyKey: 'p0-pay-final',
+    });
+    assert.equal(finalPay.newOutstandingPaise, 0);
+    assert.equal(finalPay.agreementStatus, 'COMPLETED');
+    const releasedProv = store.snapshotDoc(`organizations/${ORG}/financing_provider_records/prov_${sale.agreementId}`);
+    assert.equal(releasedProv?.enrollmentStatus, 'RELEASED');
+    assert.equal(releasedProv?.realRestrictionsEnabled, false);
+  });
 });
+

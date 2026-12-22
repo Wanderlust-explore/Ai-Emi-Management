@@ -105,6 +105,7 @@ import `in`.emiguard.core.model.PaymentMethod
 import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.PaymentStatus
 import `in`.emiguard.core.model.Product
+import `in`.emiguard.core.model.ProviderStatusInfo
 import `in`.emiguard.core.model.StaffMembership
 import `in`.emiguard.core.model.StaffRole
 import `in`.emiguard.core.model.ThemeMode
@@ -170,6 +171,7 @@ data class AdminDashboardState(
     val uploadState: PrivateUploadState = PrivateUploadState.Idle,
     val selectedAgreement: Agreement? = null,
     val selectedInstallments: List<Installment> = emptyList(),
+    val selectedProviderStatus: ProviderStatusInfo? = null,
     val inviteResult: CustomerInvitationResult? = null,
     val statusMessage: String? = null,
     val showSaleWizard: Boolean = false,
@@ -452,12 +454,25 @@ class AdminMainViewModel @Inject constructor(
     }
 
     fun selectAgreement(agreement: Agreement?) {
-        _state.update { it.copy(selectedAgreement = agreement, selectedInstallments = emptyList()) }
+        _state.update {
+            it.copy(
+                selectedAgreement = agreement,
+                selectedInstallments = emptyList(),
+                selectedProviderStatus = null
+            )
+        }
         if (agreement != null) {
             viewModelScope.launch {
-                val res = gateway.listInstallments(_state.value.orgId, agreement.agreementId)
-                if (res is AppResult.Success) {
-                    _state.update { it.copy(selectedInstallments = res.data) }
+                val (instRes, provRes) = coroutineScope {
+                    val iD = async { gateway.listInstallments(_state.value.orgId, agreement.agreementId) }
+                    val pD = async { gateway.getFinancingProviderRecord(_state.value.orgId, agreement.agreementId) }
+                    iD.await() to pD.await()
+                }
+                _state.update {
+                    it.copy(
+                        selectedInstallments = (instRes as? AppResult.Success)?.data ?: emptyList(),
+                        selectedProviderStatus = (provRes as? AppResult.Success)?.data
+                    )
                 }
             }
         }
@@ -805,19 +820,26 @@ private fun AdminShell(
                         customers = uiState.customers,
                         devices = uiState.devices,
                         onSubmitSale = adminVm::createSale,
-                        productPricesById = uiState.products.associate { it.productId to it.sellingPricePaise }
+                        productPricesById = uiState.products.associate { it.productId to it.sellingPricePaise },
+                        products = uiState.products
                     )
                 } else if (uiState.selectedAgreement != null) {
+                    val selAgr = uiState.selectedAgreement
                     AgreementDetailScreen(
-                        agreement = uiState.selectedAgreement,
+                        agreement = selAgr,
                         installments = uiState.selectedInstallments,
                         isAdmin = true,
                         onCollectPayment = {
                             adminVm.selectAgreement(null)
                             activeTab = AdminTab.PAYMENTS
                         },
-                        onGenerateInviteQr = { adminVm.generateInviteQr(uiState.selectedAgreement) },
-                        onDownloadPdf = { adminVm.generatePdf(uiState.selectedAgreement) }
+                        onGenerateInviteQr = { adminVm.generateInviteQr(selAgr) },
+                        onDownloadPdf = { adminVm.generatePdf(selAgr) },
+                        device = uiState.devices.firstOrNull { it.deviceId == selAgr.deviceId },
+                        customer = uiState.customers.firstOrNull { it.customerId == selAgr.customerId },
+                        providerStatus = uiState.selectedProviderStatus,
+                        auditLogs = uiState.auditLogs,
+                        onRefreshStatus = { adminVm.selectAgreement(selAgr) }
                     )
                 } else if (uiState.selectedCustomer != null) {
                     val cust = uiState.selectedCustomer

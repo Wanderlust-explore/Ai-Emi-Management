@@ -92,6 +92,7 @@ import `in`.emiguard.core.model.Installment
 import `in`.emiguard.core.model.InstallmentStatus
 import `in`.emiguard.core.model.InterestMethod
 import `in`.emiguard.core.model.PaymentRecord
+import `in`.emiguard.core.model.ProviderStatusInfo
 import `in`.emiguard.core.model.ThemeMode
 import `in`.emiguard.core.model.UserTenantLink
 import `in`.emiguard.core.network.NetworkMonitor
@@ -126,6 +127,7 @@ data class CustomerUiState(
     val installments: List<Installment> = emptyList(),
     val payments: List<PaymentRecord> = emptyList(),
     val disputes: List<DisputeRecord> = emptyList(),
+    val providerStatus: ProviderStatusInfo? = null,
     val showingOfflineCache: Boolean = false,
     val isLoading: Boolean = false,
     val loadError: String? = null,
@@ -161,6 +163,9 @@ class CustomerMainViewModel @Inject constructor(
                 } else emptyList()
                 val pays = (gateway.listPayments(resolvedOrgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
                 val disputes = (gateway.listDisputes(resolvedOrgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
+                val provStatus = if (primary != null) {
+                    (gateway.getFinancingProviderRecord(resolvedOrgId, primary.agreementId) as? AppResult.Success)?.data
+                } else null
 
                 val nowIso = Instant.now().toString()
                 if (agrs.isNotEmpty()) {
@@ -211,6 +216,7 @@ class CustomerMainViewModel @Inject constructor(
                         installments = insts,
                         payments = pays,
                         disputes = disputes,
+                        providerStatus = provStatus,
                         showingOfflineCache = false,
                         isLoading = false,
                         loadError = null
@@ -480,6 +486,7 @@ class CustomerMainActivity : ComponentActivity() {
                                         orgId = uiState.orgId,
                                         agreements = uiState.agreements,
                                         installments = uiState.installments,
+                                        providerStatus = uiState.providerStatus,
                                         isLoading = uiState.isLoading,
                                         onViewSchedule = { activeTab = CustomerTab.INSTALLMENTS },
                                         onRequestStatement = { agrId -> vm.requestDocument(agrId, DocumentKind.ACCOUNT_STATEMENT) }
@@ -578,6 +585,7 @@ private fun CustomerHomeContent(
     orgId: String,
     agreements: List<Agreement>,
     installments: List<Installment>,
+    providerStatus: ProviderStatusInfo?,
     isLoading: Boolean,
     onViewSchedule: () -> Unit,
     onRequestStatement: (String) -> Unit
@@ -637,6 +645,19 @@ private fun CustomerHomeContent(
                     modifier = Modifier.weight(1f)
                 )
             }
+        }
+        item {
+            val enrollmentNote = when {
+                primary.status == AgreementStatus.COMPLETED && primary.outstandingPaise == 0L ->
+                    "Account linked • Agreement completed (financing released)."
+                providerStatus?.mode == "SIMULATED_ONLY" || providerStatus == null ->
+                    "Account linked • Financing enrollment requires authorized provider (no OS controls active)."
+                else -> "Account linked • Provider status: ${providerStatus.deviceStatusLabel}"
+            }
+            InlineBanner(
+                message = enrollmentNote,
+                tone = if (primary.status == AgreementStatus.COMPLETED) BannerTone.SUCCESS else BannerTone.INFO
+            )
         }
         item {
             Button(

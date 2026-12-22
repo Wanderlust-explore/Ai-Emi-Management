@@ -38,6 +38,7 @@ import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.PaymentStatus
 import `in`.emiguard.core.model.Product
 import `in`.emiguard.core.model.ProviderKind
+import `in`.emiguard.core.model.ProviderStatusInfo
 import `in`.emiguard.core.model.ReceiptRecord
 import `in`.emiguard.core.model.StaffMembership
 import `in`.emiguard.core.model.StaffRole
@@ -662,6 +663,33 @@ class EmiGuardFirebaseGateway @Inject constructor(
     }.fold(
         onSuccess = { AppResult.Success(it) },
         onFailure = { AppResult.Error(it.message ?: "Failed to fetch disputes", cause = it) }
+    )
+
+    suspend fun getFinancingProviderRecord(
+        orgId: String,
+        agreementId: String
+    ): AppResult<ProviderStatusInfo?> = runCatching {
+        val doc = firestore
+            .collection("organizations").document(orgId)
+            .collection("financing_provider_records").document("prov_$agreementId")
+            .get()
+            .await()
+        if (!doc.exists()) return@runCatching null
+        ProviderStatusInfo(
+            recordId = doc.getString("recordId") ?: doc.id,
+            agreementId = doc.getString("agreementId") ?: agreementId,
+            providerId = doc.getString("providerId") ?: "unknown",
+            mode = doc.getString("mode") ?: "SIMULATED_ONLY",
+            realRestrictionsEnabled = doc.getBoolean("realRestrictionsEnabled") ?: false,
+            consentCaptured = doc.getBoolean("consentCaptured") ?: false,
+            enrollmentStatus = doc.getString("enrollmentStatus") ?: "STATUS_UNAVAILABLE",
+            deviceStatusLabel = doc.getString("deviceStatusLabel") ?: "Status unavailable",
+            lastSyncedAt = doc.getString("lastSyncedAt") ?: "",
+            note = doc.getString("note") ?: ""
+        )
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch financing provider status", cause = it) }
     )
 
     // --- Authoritative Cloud Function Calls ---
