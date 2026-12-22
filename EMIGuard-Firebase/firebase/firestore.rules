@@ -394,8 +394,12 @@ service cloud.firestore {
         allow write: if false;
       }
 
-      // Hashed invitation tokens — strictly backend-only
+      // Hashed invitation tokens & rate-limit buckets — strictly backend-only
       match /customer_invitations/{inviteHash} {
+        allow read, write: if false;
+      }
+
+      match /invitation_rate_limits/{bucketId} {
         allow read, write: if false;
       }
 

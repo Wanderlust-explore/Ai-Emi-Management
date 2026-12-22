@@ -7,7 +7,12 @@ import {
 } from './compatibilityEngine';
 import { allocatePaymentOldestFirst, calculateEmiSchedule } from './emiEngine';
 import { FinancingProviderAdapter, REAL_DEVICE_RESTRICTIONS_ENABLED, SimulatedFinancingProvider } from './financingProvider';
-import { DocumentKind, formatPaiseAsInr, generateFinancialPdfBuffer } from './pdfGenerator';
+import {
+  buildDocumentStoragePath,
+  DocumentKind,
+  formatPaiseAsInr,
+  generateFinancialPdfBuffer,
+} from './pdfGenerator';
 import {
   AgreementStatus,
   AuthContext,
@@ -23,6 +28,12 @@ export type DocData = Record<string, unknown>;
 export interface TxContext {
   get(path: string): Promise<DocData | null>;
   list(collectionPath: string): Promise<Array<{ id: string; data: DocData }>>;
+  queryByField(
+    collectionPath: string,
+    field: string,
+    value: string | number | boolean,
+    limitCount?: number
+  ): Promise<Array<{ id: string; data: DocData }>>;
   set(path: string, data: DocData): void;
   update(path: string, partial: DocData): void;
   delete(path: string): void;
@@ -45,7 +56,42 @@ function assertValidId(value: string, label: string): string {
   return value;
 }
 
-function assertVerifiedAuth(auth: AuthContext | null): AuthContext {
+export function parseAndValidateQrInvitePayload(
+  rawPayload: string
+): { organizationId: string; inviteCode: string } | null {
+  if (typeof rawPayload !== 'string') return null;
+  const trimmed = rawPayload.trim();
+  if (!trimmed.startsWith('emiguard://invite?')) return null;
+
+  // Reject any Android Enterprise/MDM provisioning extras or embedded PII keys
+  const lower = trimmed.toLowerCase();
+  const forbidden = ['provisioning', 'dpc', 'admin_component', 'phone=', 'email=', 'aadhaar', 'pan=', 'amount='];
+  if (forbidden.some((f) => lower.includes(f))) {
+    return null;
+  }
+
+  const query = trimmed.slice('emiguard://invite?'.length);
+  const params = new Map<string, string>();
+  try {
+    for (const part of query.split('&')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const key = decodeURIComponent(part.slice(0, idx));
+      const val = decodeURIComponent(part.slice(idx + 1));
+      if (key !== 'org' && key !== 'code') return null;
+      params.set(key, val);
+    }
+  } catch {
+    return null;
+  }
+  const org = params.get('org') ?? '';
+  const code = (params.get('code') ?? '').toUpperCase();
+  if (!/^[a-zA-Z0-9_\-]{1,128}$/.test(org)) return null;
+  if (!/^EG-[A-Z0-9]{8,40}$/.test(code)) return null;
+  return { organizationId: org, inviteCode: code };
+}
+
+export function assertVerifiedAuth(auth: AuthContext | null): AuthContext {
   if (!auth || !auth.uid) {
     throw new DomainError('unauthenticated', 'Authentication required');
   }
@@ -256,6 +302,12 @@ export class EmiGuardBackendService {
     if (!input.fullName.trim() || !/^\+?\d{10,15}$/.test(input.phone.trim())) {
       throw new DomainError('invalid-argument', 'Valid customer full name and phone required');
     }
+    if (input.consentGiven !== true) {
+      throw new DomainError(
+        'failed-precondition',
+        'Explicit customer consent is mandatory before customer registration'
+      );
+    }
 
     return this.store.runTransaction(async (tx) => {
       await requireStaffRole(tx, orgId, auth, [
@@ -295,19 +347,17 @@ export class EmiGuardBackendService {
         schemaVersion: 1,
       });
 
-      if (input.consentGiven) {
-        const consentId = this.store.generateId('consent');
-        tx.set(`organizations/${orgId}/customer_consents/${consentId}`, {
-          consentId,
-          organizationId: orgId,
-          customerId,
-          linkedUserId: null,
-          purpose: input.consentPurpose ?? 'EMI_FINANCING_AND_COMMUNICATION',
-          accepted: true,
-          capturedByUid: auth.uid,
-          capturedAt: now,
-        });
-      }
+      const consentId = this.store.generateId('consent');
+      tx.set(`organizations/${orgId}/customer_consents/${consentId}`, {
+        consentId,
+        organizationId: orgId,
+        customerId,
+        linkedUserId: null,
+        purpose: input.consentPurpose ?? 'EMI_FINANCING_AND_COMMUNICATION',
+        accepted: true,
+        capturedByUid: auth.uid,
+        capturedAt: now,
+      });
 
       writeAuditLog(
         tx,
@@ -703,11 +753,12 @@ export class EmiGuardBackendService {
     const customerId = assertValidId(input.customerId, 'customerId');
     const agreementId = assertValidId(input.agreementId, 'agreementId');
     const nowMs = Date.parse(this.store.nowIso());
-    const ttlHours = Math.min(Math.max(input.ttlHours ?? 72, 1), 168);
+    // Short default TTL (24h, bounded 1..72h) to limit exposure window
+    const ttlHours = Math.min(Math.max(input.ttlHours ?? 24, 1), 72);
     const expiresAt = new Date(nowMs + ttlHours * 3600 * 1000).toISOString();
 
-    // High-entropy short human-enterable code + zero PII inside QR payload
-    const rawCode = `EG-${randomBytes(4).toString('hex').toUpperCase()}`;
+    // Cryptographically secure 128-bit high-entropy token (zero PII inside QR payload)
+    const rawCode = `EG-${randomBytes(16).toString('hex').toUpperCase()}`;
     const inviteHash = sha256Hex(rawCode);
 
     return this.store.runTransaction(async (tx) => {
@@ -722,6 +773,12 @@ export class EmiGuardBackendService {
       const agreement = await tx.get(`organizations/${orgId}/agreements/${agreementId}`);
       if (!customer || !agreement) {
         throw new DomainError('not-found', 'Customer or agreement not found');
+      }
+      if (agreement.organizationId !== orgId || agreement.customerId !== customerId) {
+        throw new DomainError(
+          'permission-denied',
+          'Agreement does not belong to the specified customer and organization'
+        );
       }
 
       tx.set(`organizations/${orgId}/customer_invitations/${inviteHash}`, {
@@ -745,7 +802,7 @@ export class EmiGuardBackendService {
         'CUSTOMER_INVITE_CREATED',
         'customer',
         customerId,
-        `Generated single-use customer onboarding invite for ${agreement.agreementNumber}`
+        `Generated single-use onboarding invite (ref ${inviteHash.slice(0, 8)}) for ${agreement.agreementNumber}`
       );
 
       // Minimal QR URI: NO sensitive financial totals, KYC, or PII embedded
@@ -760,23 +817,39 @@ export class EmiGuardBackendService {
   ): Promise<void> {
     const auth = assertVerifiedAuth(authRaw);
     const orgId = assertValidId(input.organizationId, 'organizationId');
+    const inviteHash = assertValidId(input.inviteHash, 'inviteHash');
     await this.store.runTransaction(async (tx) => {
       await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER']);
-      const invite = await tx.get(`organizations/${orgId}/customer_invitations/${input.inviteHash}`);
+      const invite = await tx.get(`organizations/${orgId}/customer_invitations/${inviteHash}`);
       if (!invite) throw new DomainError('not-found', 'Invitation not found');
-      tx.update(`organizations/${orgId}/customer_invitations/${input.inviteHash}`, {
+      tx.update(`organizations/${orgId}/customer_invitations/${inviteHash}`, {
         status: 'REVOKED',
         revokedAt: this.store.nowIso(),
+        revokedByUid: auth.uid,
       });
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'CUSTOMER_INVITE_REVOKED',
+        'customer_invitation',
+        inviteHash.slice(0, 8),
+        `Revoked customer onboarding invite (ref ${inviteHash.slice(0, 8)})`
+      );
     });
   }
 
   async redeemCustomerInvitation(
     authRaw: AuthContext | null,
-    input: { organizationId: string; inviteCode: string; acceptedAgreementAndPrivacy: boolean }
+    input: {
+      organizationId: string;
+      inviteCode: string;
+      acceptedAgreementAndPrivacy: boolean;
+    }
   ): Promise<{ customerId: string; agreementId: string }> {
     const auth = assertVerifiedAuth(authRaw);
-    const orgId = assertValidId(input.organizationId, 'organizationId');
+    let orgId = assertValidId(input.organizationId, 'organizationId');
     if (!input.acceptedAgreementAndPrivacy) {
       throw new DomainError(
         'failed-precondition',
@@ -784,84 +857,167 @@ export class EmiGuardBackendService {
       );
     }
 
-    const inviteHash = sha256Hex(input.inviteCode.trim().toUpperCase());
+    // Support direct QR URI payloads with strict anti-PII & anti-MDM validation
+    let normalizedCode = (input.inviteCode ?? '').trim();
+    if (normalizedCode.startsWith('emiguard://')) {
+      const parsed = parseAndValidateQrInvitePayload(normalizedCode);
+      if (!parsed) {
+        throw new DomainError('invalid-argument', 'Invalid or unsafe QR invitation payload');
+      }
+      if (parsed.organizationId !== orgId) {
+        throw new DomainError('permission-denied', 'Invitation belongs to a different organization');
+      }
+      orgId = parsed.organizationId;
+      normalizedCode = parsed.inviteCode;
+    } else {
+      normalizedCode = normalizedCode.toUpperCase();
+    }
+
+    if (!/^EG-[A-Z0-9]{8,40}$/.test(normalizedCode)) {
+      throw new DomainError('invalid-argument', 'Invalid invitation code format');
+    }
+
+    const inviteHash = sha256Hex(normalizedCode);
     const now = this.store.nowIso();
+    const nowMs = Date.parse(now);
+    const rateLimitPath = `organizations/${orgId}/invitation_rate_limits/${sha256Hex(auth.uid).slice(0, 32)}`;
+    const WINDOW_MS = 15 * 60 * 1000;
+    const MAX_FAILED_ATTEMPTS = 5;
 
-    return this.store.runTransaction(async (tx) => {
-      const invite = await tx.get(`organizations/${orgId}/customer_invitations/${inviteHash}`);
-      if (!invite) {
-        throw new DomainError('not-found', 'Invalid invitation code');
-      }
-      if (invite.status !== 'ACTIVE') {
-        throw new DomainError('failed-precondition', `Invitation is ${invite.status}`);
-      }
-      if (Date.parse(invite.expiresAt as string) < Date.parse(now)) {
+    // Commit rate-limit increments on failure before surfacing safe error
+    const outcome = await this.store.runTransaction(
+      async (tx): Promise<
+        | { ok: true; customerId: string; agreementId: string }
+        | { ok: false; code: DomainError['code']; message: string }
+      > => {
+        const rateDoc = await tx.get(rateLimitPath);
+        const windowStart =
+          typeof rateDoc?.windowStartMs === 'number' ? rateDoc.windowStartMs : nowMs;
+        const inWindow = nowMs - windowStart < WINDOW_MS;
+        const attempts = inWindow ? Number(rateDoc?.failedAttempts ?? 0) : 0;
+
+        if (attempts >= MAX_FAILED_ATTEMPTS) {
+          return {
+            ok: false,
+            code: 'resource-exhausted',
+            message: 'Too many invalid invitation attempts. Please wait 15 minutes and try again.',
+          };
+        }
+
+        const recordFailure = (code: DomainError['code'], message: string) => {
+          tx.set(rateLimitPath, {
+            uidHash: sha256Hex(auth.uid).slice(0, 16),
+            organizationId: orgId,
+            windowStartMs: inWindow ? windowStart : nowMs,
+            failedAttempts: attempts + 1,
+            updatedAt: now,
+          });
+          return { ok: false as const, code, message };
+        };
+
+        const invite = await tx.get(`organizations/${orgId}/customer_invitations/${inviteHash}`);
+        if (!invite || invite.organizationId !== orgId) {
+          return recordFailure('not-found', 'Invalid or unavailable invitation code');
+        }
+        if (invite.status !== 'ACTIVE') {
+          return recordFailure('failed-precondition', `Invitation is ${String(invite.status)}`);
+        }
+        if (Date.parse(invite.expiresAt as string) < nowMs) {
+          tx.update(`organizations/${orgId}/customer_invitations/${inviteHash}`, {
+            status: 'EXPIRED',
+          });
+          return recordFailure('failed-precondition', 'Invitation has expired');
+        }
+
+        const customerId = invite.customerId as string;
+        const agreementId = invite.agreementId as string;
+        const customer = await tx.get(`organizations/${orgId}/customers/${customerId}`);
+        const agreement = await tx.get(`organizations/${orgId}/agreements/${agreementId}`);
+        if (!customer || !agreement) {
+          return recordFailure('not-found', 'Associated customer or agreement not found');
+        }
+        if (agreement.customerId !== customerId || agreement.organizationId !== orgId) {
+          return recordFailure('permission-denied', 'Invitation binding validation failed');
+        }
+        if (customer.linkedUserId && customer.linkedUserId !== auth.uid) {
+          return recordFailure(
+            'already-exists',
+            'Customer account is already linked to another user'
+          );
+        }
+
+        // Success: reset rate limit bucket and consume invitation atomically
+        tx.delete(rateLimitPath);
         tx.update(`organizations/${orgId}/customer_invitations/${inviteHash}`, {
-          status: 'EXPIRED',
+          status: 'REDEEMED',
+          redeemedByUid: auth.uid,
+          redeemedAt: now,
         });
-        throw new DomainError('failed-precondition', 'Invitation has expired');
-      }
 
-      const customerId = invite.customerId as string;
-      const agreementId = invite.agreementId as string;
-      const customer = await tx.get(`organizations/${orgId}/customers/${customerId}`);
-      if (!customer) throw new DomainError('not-found', 'Customer not found');
-      if (customer.linkedUserId && customer.linkedUserId !== auth.uid) {
-        throw new DomainError('already-exists', 'Customer account is already linked to another user');
-      }
+        tx.update(`organizations/${orgId}/customers/${customerId}`, {
+          linkedUserId: auth.uid,
+          updatedAt: now,
+        });
 
-      tx.update(`organizations/${orgId}/customer_invitations/${inviteHash}`, {
-        status: 'REDEEMED',
-        redeemedByUid: auth.uid,
-        redeemedAt: now,
-      });
+        tx.update(`organizations/${orgId}/agreements/${agreementId}`, {
+          linkedUserId: auth.uid,
+          status: 'ACTIVE',
+          customerAcceptedAt: now,
+          updatedAt: now,
+        });
 
-      tx.update(`organizations/${orgId}/customers/${customerId}`, {
-        linkedUserId: auth.uid,
-        updatedAt: now,
-      });
-
-      tx.update(`organizations/${orgId}/agreements/${agreementId}`, {
-        linkedUserId: auth.uid,
-        status: 'ACTIVE',
-        customerAcceptedAt: now,
-        updatedAt: now,
-      });
-
-      const installments = await tx.list(
-        `organizations/${orgId}/agreements/${agreementId}/installments`
-      );
-      for (const inst of installments) {
-        tx.update(
-          `organizations/${orgId}/agreements/${agreementId}/installments/${inst.id}`,
-          { linkedUserId: auth.uid }
+        const installments = await tx.list(
+          `organizations/${orgId}/agreements/${agreementId}/installments`
         );
+        for (const inst of installments) {
+          tx.update(
+            `organizations/${orgId}/agreements/${agreementId}/installments/${inst.id}`,
+            { linkedUserId: auth.uid }
+          );
+        }
+
+        tx.set(`user_links/${auth.uid}/tenants/${orgId}`, {
+          organizationId: orgId,
+          customerId,
+          linkedAt: now,
+        });
+
+        tx.update(`organizations/${orgId}/financing_provider_records/prov_${agreementId}`, {
+          linkedUserId: auth.uid,
+          lastSyncedAt: now,
+        });
+
+        const consentId = this.store.generateId('consent');
+        tx.set(`organizations/${orgId}/customer_consents/${consentId}`, {
+          consentId,
+          organizationId: orgId,
+          customerId,
+          linkedUserId: auth.uid,
+          purpose: 'AGREEMENT_LINKING_AND_PRIVACY',
+          accepted: true,
+          capturedByUid: auth.uid,
+          capturedAt: now,
+        });
+
+        writeAuditLog(
+          tx,
+          this.store,
+          orgId,
+          auth.uid,
+          'CUSTOMER_INVITE_REDEEMED',
+          'agreement',
+          agreementId,
+          `Customer ${customerId} linked account via invite ref ${inviteHash.slice(0, 8)}`
+        );
+
+        return { ok: true, customerId, agreementId };
       }
+    );
 
-      tx.set(`user_links/${auth.uid}/tenants/${orgId}`, {
-        organizationId: orgId,
-        customerId,
-        linkedAt: now,
-      });
-
-      tx.update(`organizations/${orgId}/financing_provider_records/prov_${agreementId}`, {
-        linkedUserId: auth.uid,
-        lastSyncedAt: now,
-      });
-
-      writeAuditLog(
-        tx,
-        this.store,
-        orgId,
-        auth.uid,
-        'CUSTOMER_INVITE_REDEEMED',
-        'agreement',
-        agreementId,
-        `Customer ${customerId} linked account and accepted agreement`
-      );
-
-      return { customerId, agreementId };
-    });
+    if (!outcome.ok) {
+      throw new DomainError(outcome.code, outcome.message);
+    }
+    return { customerId: outcome.customerId, agreementId: outcome.agreementId };
   }
 
   async recordPayment(
@@ -948,6 +1104,7 @@ export class EmiGuardBackendService {
       const newTotalPaid = ((agreement.totalPaidPaise as number) ?? 0) + input.amountPaise;
       const newOutstanding = (agreement.totalRepaymentPaise as number) - newTotalPaid;
       const newStatus: AgreementStatus = newOutstanding === 0 ? 'COMPLETED' : 'ACTIVE';
+      const allocationIds: string[] = allocations.map(() => this.store.generateId('alloc'));
 
       tx.set(`organizations/${orgId}/payments/${paymentId}`, {
         paymentId,
@@ -961,19 +1118,22 @@ export class EmiGuardBackendService {
         referenceNumber: input.referenceNumber?.trim() ?? '',
         status: 'VERIFIED',
         idempotencyKey: idempKey,
+        allocationIds,
         recordedByUid: auth.uid,
         recordedAt: now,
         reversedAt: null,
         reversalId: null,
       });
 
-      for (const alloc of allocations) {
-        const allocId = this.store.generateId('alloc');
+      for (let i = 0; i < allocations.length; i++) {
+        const alloc = allocations[i];
+        const allocId = allocationIds[i];
         tx.set(`organizations/${orgId}/payment_allocations/${allocId}`, {
           allocationId: allocId,
           organizationId: orgId,
           paymentId,
           agreementId,
+          linkedUserId: agreement.linkedUserId ?? null,
           installmentId: alloc.installmentId,
           installmentNumber: alloc.installmentNumber,
           allocatedPaise: alloc.allocatedPaise,
@@ -1013,6 +1173,13 @@ export class EmiGuardBackendService {
         });
       }
 
+      const receiptPathInfo = buildDocumentStoragePath(
+        orgId,
+        agreement.customerId as string,
+        agreement.agreementNumber as string,
+        'PAYMENT_RECEIPT',
+        receiptId
+      );
       tx.set(`organizations/${orgId}/receipts/${receiptId}`, {
         receiptId,
         receiptNumber: `RCP-${receiptId.slice(-6).toUpperCase()}`,
@@ -1024,7 +1191,8 @@ export class EmiGuardBackendService {
         amountPaise: input.amountPaise,
         method: input.method,
         issuedAt: now,
-        storagePath: `organizations/${orgId}/customers/${agreement.customerId}/documents/${receiptId}.pdf`,
+        fileName: receiptPathInfo.fileName,
+        storagePath: receiptPathInfo.storagePath,
       });
 
       // Update server-maintained daily collection summary
@@ -1086,11 +1254,20 @@ export class EmiGuardBackendService {
       paymentId: string;
       reason: string;
       asOfIsoDate?: string;
+      idempotencyKey?: string;
     }
-  ): Promise<{ reversalId: string; newOutstandingPaise: number; agreementStatus: AgreementStatus }> {
+  ): Promise<{
+    reversalId: string;
+    newOutstandingPaise: number;
+    agreementStatus: AgreementStatus;
+    alreadyProcessed: boolean;
+  }> {
     const auth = assertVerifiedAuth(authRaw);
     const orgId = assertValidId(input.organizationId, 'organizationId');
     const paymentId = assertValidId(input.paymentId, 'paymentId');
+    const revIdempKey = input.idempotencyKey
+      ? assertValidId(input.idempotencyKey, 'idempotencyKey')
+      : null;
     const now = this.store.nowIso();
     const asOfDate = input.asOfIsoDate ?? now.slice(0, 10);
 
@@ -1102,17 +1279,76 @@ export class EmiGuardBackendService {
       await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER', 'ACCOUNTANT']);
 
       const payment = await tx.get(`organizations/${orgId}/payments/${paymentId}`);
-      if (!payment) throw new DomainError('not-found', 'Payment not found');
+      if (!payment || payment.organizationId !== orgId) {
+        throw new DomainError('not-found', 'Payment not found');
+      }
       if (payment.status === 'REVERSED') {
+        if (revIdempKey && payment.reversalIdempotencyKey === revIdempKey) {
+          const existingAgr = await tx.get(
+            `organizations/${orgId}/agreements/${payment.agreementId as string}`
+          );
+          return {
+            reversalId: payment.reversalId as string,
+            newOutstandingPaise: (existingAgr?.outstandingPaise as number) ?? 0,
+            agreementStatus: (existingAgr?.status as AgreementStatus) ?? 'ACTIVE',
+            alreadyProcessed: true,
+          };
+        }
         throw new DomainError('failed-precondition', 'Payment has already been reversed');
       }
 
       const agreementId = payment.agreementId as string;
       const agreement = await tx.get(`organizations/${orgId}/agreements/${agreementId}`);
-      if (!agreement) throw new DomainError('not-found', 'Agreement not found');
+      if (!agreement || agreement.organizationId !== orgId) {
+        throw new DomainError('not-found', 'Agreement not found');
+      }
 
-      const allAllocs = await tx.list(`organizations/${orgId}/payment_allocations`);
-      const targetAllocs = allAllocs.filter((a) => a.data.paymentId === paymentId);
+      // Bounded authoritative allocation lookup (NEVER uses unbounded tx.list over org history):
+      // 1. Primary O(k) direct tx.get using allocationIds stored immutably on the payment record.
+      // 2. Fallback indexed queryByField('paymentId', paymentId) for legacy payments pre-migration.
+      const targetAllocs: Array<{ id: string; data: DocData }> = [];
+      const storedAllocIds = Array.isArray(payment.allocationIds)
+        ? (payment.allocationIds as string[])
+        : [];
+      if (storedAllocIds.length > 0) {
+        for (const allocId of storedAllocIds) {
+          const doc = await tx.get(`organizations/${orgId}/payment_allocations/${allocId}`);
+          if (!doc) {
+            throw new DomainError(
+              'failed-precondition',
+              `Missing authoritative allocation document ${allocId}`
+            );
+          }
+          targetAllocs.push({ id: allocId, data: doc });
+        }
+      } else {
+        const queried = await tx.queryByField(
+          `organizations/${orgId}/payment_allocations`,
+          'paymentId',
+          paymentId,
+          120
+        );
+        targetAllocs.push(...queried);
+      }
+
+      const amountPaise = payment.amountPaise as number;
+      let allocatedSum = 0;
+      for (const allocDoc of targetAllocs) {
+        if (
+          allocDoc.data.organizationId !== orgId ||
+          allocDoc.data.paymentId !== paymentId ||
+          allocDoc.data.agreementId !== agreementId
+        ) {
+          throw new DomainError('failed-precondition', 'Allocation ownership mismatch detected');
+        }
+        allocatedSum += Number(allocDoc.data.allocatedPaise ?? 0);
+      }
+      if (allocatedSum !== amountPaise) {
+        throw new DomainError(
+          'failed-precondition',
+          `Reversal invariant failed: allocated ${allocatedSum} paise != payment ${amountPaise} paise`
+        );
+      }
 
       for (const allocDoc of targetAllocs) {
         const instId = allocDoc.data.installmentId as string;
@@ -1125,19 +1361,35 @@ export class EmiGuardBackendService {
             newPaid >= (inst.amountDuePaise as number)
               ? 'PAID'
               : newPaid > 0
-                ? 'PARTIAL'
+                ? (inst.dueDate as string) < asOfDate
+                  ? 'OVERDUE'
+                  : 'PARTIAL'
                 : (inst.dueDate as string) < asOfDate
                   ? 'OVERDUE'
                   : 'PENDING';
-          tx.update(instPath, { amountPaidPaise: newPaid, status, paidAt: null });
+          tx.update(instPath, {
+            amountPaidPaise: newPaid,
+            status,
+            paidAt: status === 'PAID' ? inst.paidAt : null,
+          });
         }
       }
 
-      const amountPaise = payment.amountPaise as number;
       const newTotalPaid = Math.max(0, ((agreement.totalPaidPaise as number) ?? 0) - amountPaise);
       const newOutstanding = (agreement.totalRepaymentPaise as number) - newTotalPaid;
       const wasCompleted = agreement.status === 'COMPLETED';
-      const newStatus: AgreementStatus = newOutstanding === 0 ? 'COMPLETED' : 'ACTIVE';
+      const agreementDisputes = await tx.queryByField(
+        `organizations/${orgId}/disputes`,
+        'agreementId',
+        agreementId,
+        20
+      );
+      const hasOpenDispute = agreementDisputes.some((d) => d.data.status === 'OPEN');
+      const newStatus: AgreementStatus = hasOpenDispute
+        ? 'DISPUTED'
+        : newOutstanding === 0
+          ? 'COMPLETED'
+          : 'ACTIVE';
 
       const reversalId = this.store.generateId('rev');
       tx.set(`organizations/${orgId}/payment_reversals/${reversalId}`, {
@@ -1149,6 +1401,8 @@ export class EmiGuardBackendService {
         linkedUserId: payment.linkedUserId ?? null,
         amountPaise,
         reason: input.reason.trim(),
+        idempotencyKey: revIdempKey,
+        reversedAllocationCount: targetAllocs.length,
         reversedByUid: auth.uid,
         reversedAt: now,
       });
@@ -1156,6 +1410,7 @@ export class EmiGuardBackendService {
       tx.update(`organizations/${orgId}/payments/${paymentId}`, {
         status: 'REVERSED',
         reversalId,
+        reversalIdempotencyKey: revIdempKey,
         reversedAt: now,
       });
 
@@ -1163,10 +1418,13 @@ export class EmiGuardBackendService {
         totalPaidPaise: newTotalPaid,
         outstandingPaise: newOutstanding,
         status: newStatus,
+        completedAt: newStatus === 'COMPLETED' ? agreement.completedAt : null,
         updatedAt: now,
       });
 
-      const customer = await tx.get(`organizations/${orgId}/customers/${payment.customerId as string}`);
+      const customer = await tx.get(
+        `organizations/${orgId}/customers/${payment.customerId as string}`
+      );
       if (customer) {
         tx.update(`organizations/${orgId}/customers/${payment.customerId as string}`, {
           totalOutstandingPaise: ((customer.totalOutstandingPaise as number) ?? 0) + amountPaise,
@@ -1174,6 +1432,23 @@ export class EmiGuardBackendService {
             ? ((customer.activeAgreementCount as number) ?? 0) + 1
             : (customer.activeAgreementCount as number) ?? 1,
           updatedAt: now,
+        });
+      }
+
+      if (wasCompleted && newOutstanding > 0) {
+        const provRec = this.provider.reconcileStatus({
+          recordId: `prov_${agreementId}`,
+          organizationId: orgId,
+          agreementId,
+          deviceId: agreement.deviceId as string,
+          linkedUserId: (agreement.linkedUserId as string | null) ?? null,
+          consentCaptured: true,
+          hasOpenDispute,
+          outstandingPaise: newOutstanding,
+          nowIso: now,
+        });
+        tx.set(`organizations/${orgId}/financing_provider_records/${provRec.recordId}`, {
+          ...provRec,
         });
       }
 
@@ -1196,10 +1471,15 @@ export class EmiGuardBackendService {
         'PAYMENT_REVERSED',
         'payment',
         paymentId,
-        `Reversed ${formatPaiseAsInr(amountPaise)} (Reason: ${input.reason.trim()}); restored balance ${formatPaiseAsInr(newOutstanding)}`
+        `Reversed ${formatPaiseAsInr(amountPaise)} across ${targetAllocs.length} allocation(s) (Reason: ${input.reason.trim()}); restored balance ${formatPaiseAsInr(newOutstanding)}`
       );
 
-      return { reversalId, newOutstandingPaise: newOutstanding, agreementStatus: newStatus };
+      return {
+        reversalId,
+        newOutstandingPaise: newOutstanding,
+        agreementStatus: newStatus,
+        alreadyProcessed: false,
+      };
     });
   }
 
@@ -1219,9 +1499,15 @@ export class EmiGuardBackendService {
     const agreementId = assertValidId(input.agreementId, 'agreementId');
     const now = this.store.nowIso();
 
+    if (input.action !== 'CREATE' && input.action !== 'RESOLVE') {
+      throw new DomainError('invalid-argument', 'Dispute action must be CREATE or RESOLVE');
+    }
+
     return this.store.runTransaction(async (tx) => {
       const agreement = await tx.get(`organizations/${orgId}/agreements/${agreementId}`);
-      if (!agreement) throw new DomainError('not-found', 'Agreement not found');
+      if (!agreement || agreement.organizationId !== orgId) {
+        throw new DomainError('not-found', 'Agreement not found');
+      }
 
       if (input.action === 'CREATE') {
         const isCustomer = agreement.linkedUserId === auth.uid;
@@ -1233,19 +1519,30 @@ export class EmiGuardBackendService {
             'ACCOUNTANT',
           ]);
         }
+        const reasonText = (input.reason ?? '').trim();
+        if (reasonText.length < 5) {
+          throw new DomainError('invalid-argument', 'A clear dispute reason (min 5 chars) is required');
+        }
         const disputeId = this.store.generateId('disp');
+        const previousStatus = (agreement.status as AgreementStatus) ?? 'ACTIVE';
         tx.set(`organizations/${orgId}/disputes/${disputeId}`, {
           disputeId,
           organizationId: orgId,
           agreementId,
           customerId: agreement.customerId,
           linkedUserId: agreement.linkedUserId ?? null,
-          reason: input.reason?.trim() ?? 'Balance or payment inquiry',
+          reason: reasonText,
+          previousAgreementStatus: previousStatus,
           status: 'OPEN',
           createdByUid: auth.uid,
           createdAt: now,
           resolvedAt: null,
           resolutionNote: null,
+        });
+
+        tx.update(`organizations/${orgId}/agreements/${agreementId}`, {
+          status: 'DISPUTED',
+          updatedAt: now,
         });
 
         const provRec = this.provider.reconcileStatus({
@@ -1263,18 +1560,73 @@ export class EmiGuardBackendService {
           ...provRec,
         });
 
-        writeAuditLog(tx, this.store, orgId, auth.uid, 'DISPUTE_OPENED', 'dispute', disputeId, `Dispute opened for ${agreement.agreementNumber}`);
+        writeAuditLog(
+          tx,
+          this.store,
+          orgId,
+          auth.uid,
+          'DISPUTE_OPENED',
+          'dispute',
+          disputeId,
+          `Dispute opened for ${agreement.agreementNumber}`
+        );
         return { disputeId, status: 'OPEN' };
       }
 
+      // RESOLVE branch: strict existence, tenant, agreement binding & single-resolve checks
       await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER']);
       const disputeId = assertValidId(input.disputeId ?? '', 'disputeId');
+      const noteText = (input.resolutionNote ?? '').trim();
+      if (noteText.length < 5) {
+        throw new DomainError(
+          'invalid-argument',
+          'A clear resolution note (min 5 chars) is required'
+        );
+      }
+      const dispute = await tx.get(`organizations/${orgId}/disputes/${disputeId}`);
+      if (!dispute) {
+        throw new DomainError('not-found', 'Dispute not found');
+      }
+      if (dispute.organizationId !== orgId || dispute.agreementId !== agreementId) {
+        throw new DomainError(
+          'permission-denied',
+          'Dispute does not belong to the specified agreement and organization'
+        );
+      }
+      if (dispute.status !== 'OPEN') {
+        throw new DomainError('failed-precondition', `Dispute is already ${String(dispute.status)}`);
+      }
+
       tx.update(`organizations/${orgId}/disputes/${disputeId}`, {
         status: 'RESOLVED',
-        resolutionNote: input.resolutionNote?.trim() ?? 'Resolved by retailer admin',
+        resolutionNote: noteText,
         resolvedByUid: auth.uid,
         resolvedAt: now,
       });
+
+      const otherDisputes = await tx.queryByField(
+        `organizations/${orgId}/disputes`,
+        'agreementId',
+        agreementId,
+        20
+      );
+      const stillHasOpenDispute = otherDisputes.some(
+        (d) => d.id !== disputeId && d.data.status === 'OPEN'
+      );
+
+      if (!stillHasOpenDispute) {
+        const restoredStatus: AgreementStatus =
+          (agreement.outstandingPaise as number) === 0
+            ? 'COMPLETED'
+            : ((dispute.previousAgreementStatus as AgreementStatus) &&
+                dispute.previousAgreementStatus !== 'DISPUTED')
+              ? (dispute.previousAgreementStatus as AgreementStatus)
+              : 'ACTIVE';
+        tx.update(`organizations/${orgId}/agreements/${agreementId}`, {
+          status: restoredStatus,
+          updatedAt: now,
+        });
+      }
 
       const provRec = this.provider.reconcileStatus({
         recordId: `prov_${agreementId}`,
@@ -1283,7 +1635,7 @@ export class EmiGuardBackendService {
         deviceId: agreement.deviceId as string,
         linkedUserId: (agreement.linkedUserId as string | null) ?? null,
         consentCaptured: true,
-        hasOpenDispute: false,
+        hasOpenDispute: stillHasOpenDispute,
         outstandingPaise: agreement.outstandingPaise as number,
         nowIso: now,
       });
@@ -1291,7 +1643,16 @@ export class EmiGuardBackendService {
         ...provRec,
       });
 
-      writeAuditLog(tx, this.store, orgId, auth.uid, 'DISPUTE_RESOLVED', 'dispute', disputeId, `Dispute resolved for ${agreement.agreementNumber}`);
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'DISPUTE_RESOLVED',
+        'dispute',
+        disputeId,
+        `Dispute resolved for ${agreement.agreementNumber}`
+      );
       return { disputeId, status: 'RESOLVED' };
     });
   }
@@ -1299,7 +1660,13 @@ export class EmiGuardBackendService {
   async generateDocumentPdf(
     authRaw: AuthContext | null,
     input: { organizationId: string; agreementId: string; kind: DocumentKind; paymentId?: string }
-  ): Promise<{ fileName: string; pdfBuffer: Buffer }> {
+  ): Promise<{
+    fileName: string;
+    storagePath: string;
+    organizationId: string;
+    customerId: string;
+    pdfBuffer: Buffer;
+  }> {
     const auth = assertVerifiedAuth(authRaw);
     const orgId = assertValidId(input.organizationId, 'organizationId');
     const agreementId = assertValidId(input.agreementId, 'agreementId');
@@ -1364,8 +1731,20 @@ export class EmiGuardBackendService {
         generatedAtIso: this.store.nowIso(),
       });
 
+      const customerId = agreement.customerId as string;
+      const { fileName, storagePath } = buildDocumentStoragePath(
+        orgId,
+        customerId,
+        agreement.agreementNumber as string,
+        input.kind,
+        input.paymentId
+      );
+
       return {
-        fileName: `${agreement.agreementNumber}_${input.kind.toLowerCase()}.pdf`,
+        fileName,
+        storagePath,
+        organizationId: orgId,
+        customerId,
         pdfBuffer,
       };
     });
@@ -1435,6 +1814,246 @@ export class EmiGuardBackendService {
         allowSimulatedProvider: Boolean(input.allowSimulatedProvider),
         isOrdinaryManagedTestDevice: Boolean(input.isOrdinaryManagedTestDevice),
       });
+    });
+  }
+
+  async createBranch(
+    authRaw: AuthContext | null,
+    input: {
+      organizationId: string;
+      branchId?: string;
+      name: string;
+      code: string;
+      address: string;
+    }
+  ): Promise<{ branchId: string }> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const branchId = input.branchId
+      ? assertValidId(input.branchId, 'branchId')
+      : this.store.generateId('br');
+    const now = this.store.nowIso();
+    if (!input.name?.trim() || !input.code?.trim()) {
+      throw new DomainError('invalid-argument', 'Branch name and code are required');
+    }
+
+    return this.store.runTransaction(async (tx) => {
+      await requireStaffRole(tx, orgId, auth, ['PLATFORM_ADMIN', 'OWNER']);
+      const existing = await tx.get(`organizations/${orgId}/branches/${branchId}`);
+      if (existing) {
+        throw new DomainError('already-exists', `Branch ${branchId} already exists`);
+      }
+      tx.set(`organizations/${orgId}/branches/${branchId}`, {
+        branchId,
+        organizationId: orgId,
+        name: input.name.trim(),
+        code: input.code.trim().toUpperCase(),
+        address: (input.address ?? '').trim(),
+        active: true,
+        createdAt: now,
+      });
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'BRANCH_CREATED',
+        'branch',
+        branchId,
+        `Created branch ${input.name.trim()} (${input.code.trim().toUpperCase()})`
+      );
+      return { branchId };
+    });
+  }
+
+  async addGuarantor(
+    authRaw: AuthContext | null,
+    input: {
+      organizationId: string;
+      customerId: string;
+      fullName: string;
+      phone: string;
+      relationship: string;
+      consentCaptured: boolean;
+    }
+  ): Promise<{ guarantorId: string }> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const customerId = assertValidId(input.customerId, 'customerId');
+    if (!input.fullName?.trim() || !/^\+?\d{10,15}$/.test((input.phone ?? '').trim())) {
+      throw new DomainError('invalid-argument', 'Valid guarantor full name and phone required');
+    }
+    if (input.consentCaptured !== true) {
+      throw new DomainError(
+        'failed-precondition',
+        'Explicit guarantor consent is mandatory before storing guarantor information'
+      );
+    }
+    const now = this.store.nowIso();
+
+    return this.store.runTransaction(async (tx) => {
+      await requireStaffRole(tx, orgId, auth, [
+        'PLATFORM_ADMIN',
+        'OWNER',
+        'BRANCH_MANAGER',
+        'SALES_EXECUTIVE',
+      ]);
+      const customer = await tx.get(`organizations/${orgId}/customers/${customerId}`);
+      if (!customer) throw new DomainError('not-found', 'Customer not found');
+
+      const guarantorId = this.store.generateId('guar');
+      tx.set(`organizations/${orgId}/guarantors/${guarantorId}`, {
+        guarantorId,
+        organizationId: orgId,
+        customerId,
+        fullName: input.fullName.trim(),
+        phone: input.phone.trim(),
+        relationship: (input.relationship ?? 'FAMILY').trim(),
+        consentCaptured: true,
+        linkedUserId: null,
+        capturedByUid: auth.uid,
+        createdAt: now,
+      });
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'GUARANTOR_ADDED',
+        'guarantor',
+        guarantorId,
+        `Added guarantor ${input.fullName.trim()} for customer ${customerId}`
+      );
+      return { guarantorId };
+    });
+  }
+
+  async registerCustomerDocument(
+    authRaw: AuthContext | null,
+    input: {
+      organizationId: string;
+      customerId: string;
+      documentType: 'KYC_ID' | 'CUSTOMER_PHOTO' | 'SIGNATURE' | 'OTHER';
+      storagePath: string;
+      contentType: string;
+    }
+  ): Promise<{ docId: string }> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const customerId = assertValidId(input.customerId, 'customerId');
+    const expectedPrefix = `organizations/${orgId}/customers/${customerId}/`;
+    if (
+      typeof input.storagePath !== 'string' ||
+      !input.storagePath.startsWith(expectedPrefix) ||
+      input.storagePath.includes('..')
+    ) {
+      throw new DomainError('invalid-argument', 'Storage path escapes customer tenant boundary');
+    }
+    const now = this.store.nowIso();
+
+    return this.store.runTransaction(async (tx) => {
+      await requireStaffRole(tx, orgId, auth, [
+        'PLATFORM_ADMIN',
+        'OWNER',
+        'BRANCH_MANAGER',
+        'SALES_EXECUTIVE',
+      ]);
+      const customer = await tx.get(`organizations/${orgId}/customers/${customerId}`);
+      if (!customer) throw new DomainError('not-found', 'Customer not found');
+
+      const docId = this.store.generateId('cdoc');
+      tx.set(`organizations/${orgId}/customer_documents/${docId}`, {
+        docId,
+        organizationId: orgId,
+        customerId,
+        linkedUserId: (customer.linkedUserId as string | null) ?? null,
+        documentType: input.documentType,
+        storagePath: input.storagePath,
+        contentType: input.contentType,
+        uploadedByUid: auth.uid,
+        createdAt: now,
+      });
+      writeAuditLog(
+        tx,
+        this.store,
+        orgId,
+        auth.uid,
+        'CUSTOMER_DOCUMENT_REGISTERED',
+        'customer_document',
+        docId,
+        `Registered ${input.documentType} document for ${customerId}`
+      );
+      return { docId };
+    });
+  }
+
+  async validateStaffSession(
+    authRaw: AuthContext | null,
+    input: { organizationId: string }
+  ): Promise<{
+    authorized: boolean;
+    role: StaffRole;
+    branchIds: string[];
+    displayName: string;
+    organizationName: string;
+  }> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+
+    return this.store.runTransaction(async (tx) => {
+      const org = await tx.get(`organizations/${orgId}`);
+      if (!org || org.status !== 'ACTIVE') {
+        throw new DomainError('permission-denied', 'Organization is not active');
+      }
+      const member = await tx.get(`organizations/${orgId}/staff_memberships/${auth.uid}`);
+      if (!member || member.status !== 'ACTIVE') {
+        throw new DomainError('permission-denied', 'Staff session revoked or inactive');
+      }
+      return {
+        authorized: true,
+        role: member.role as StaffRole,
+        branchIds: Array.isArray(member.branchIds) ? (member.branchIds as string[]) : [],
+        displayName: (member.displayName as string) ?? auth.uid,
+        organizationName: (org.name as string) ?? orgId,
+      };
+    });
+  }
+
+  async saveNotificationPreferences(
+    authRaw: AuthContext | null,
+    input: {
+      organizationId: string;
+      upcomingReminders: boolean;
+      dueTodayReminders: boolean;
+      overdueReminders: boolean;
+      paymentConfirmations: boolean;
+      disputeUpdates: boolean;
+      lockScreenSafeMode: boolean;
+      fcmToken?: string;
+    }
+  ): Promise<{ ok: true }> {
+    const auth = assertVerifiedAuth(authRaw);
+    const orgId = assertValidId(input.organizationId, 'organizationId');
+    const now = this.store.nowIso();
+
+    return this.store.runTransaction(async (tx) => {
+      const isStaff = await tx.get(`organizations/${orgId}/staff_memberships/${auth.uid}`);
+      const isLinked = await tx.get(`user_links/${auth.uid}/tenants/${orgId}`);
+      if ((!isStaff || isStaff.status !== 'ACTIVE') && !isLinked) {
+        throw new DomainError('permission-denied', 'No active tenant association for notifications');
+      }
+      tx.set(`organizations/${orgId}/notification_preferences/${auth.uid}`, {
+        uid: auth.uid,
+        upcomingReminders: Boolean(input.upcomingReminders),
+        dueTodayReminders: Boolean(input.dueTodayReminders),
+        overdueReminders: Boolean(input.overdueReminders),
+        paymentConfirmations: Boolean(input.paymentConfirmations),
+        disputeUpdates: Boolean(input.disputeUpdates),
+        lockScreenSafeMode: Boolean(input.lockScreenSafeMode),
+        fcmTokenHash: input.fcmToken ? sha256Hex(input.fcmToken).slice(0, 32) : null,
+        updatedAt: now,
+      });
+      return { ok: true };
     });
   }
 }

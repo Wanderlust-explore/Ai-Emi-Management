@@ -1,7 +1,13 @@
 import * as admin from 'firebase-admin';
-import { onCall, HttpsError, CallableRequest } from 'firebase-functions/v2/https';
+import { onCall, HttpsError, CallableRequest, CallableOptions } from 'firebase-functions/v2/https';
 import { setGlobalOptions } from 'firebase-functions/v2';
-import { EmiGuardBackendService, DataStore, DocData, TxContext } from './services';
+import {
+  assertVerifiedAuth,
+  EmiGuardBackendService,
+  DataStore,
+  DocData,
+  TxContext,
+} from './services';
 import { AuthContext, DomainError } from './types';
 import { calculateEmiSchedule } from './emiEngine';
 
@@ -14,6 +20,22 @@ setGlobalOptions({
   memory: '256MiB',
   timeoutSeconds: 30,
 });
+
+/**
+ * Determines App Check enforcement safely per environment.
+ * NEVER permits hardcoded debug tokens or production bypass env vars.
+ * Only the official Firebase Functions Emulator runtime disables strict token verification.
+ */
+export function shouldEnforceAppCheck(env: NodeJS.ProcessEnv = process.env): boolean {
+  const isOfficialEmulator =
+    env.FUNCTIONS_EMULATOR === 'true' && Boolean(env.FIRESTORE_EMULATOR_HOST);
+  return !isOfficialEmulator;
+}
+
+const CALLABLE_SECURITY_OPTIONS: CallableOptions = {
+  enforceAppCheck: shouldEnforceAppCheck(),
+  consumeAppCheckToken: false,
+};
 
 const firestoreDb = admin.firestore();
 const storageBucket = admin.storage().bucket();
@@ -30,6 +52,18 @@ const adminStore: DataStore = {
         },
         async list(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
           const snap = await fTx.get(firestoreDb.collection(collectionPath).limit(200));
+          return snap.docs.map((d) => ({ id: d.id, data: d.data() as DocData }));
+        },
+        async queryByField(
+          collectionPath: string,
+          field: string,
+          value: string | number | boolean,
+          limitCount = 100
+        ): Promise<Array<{ id: string; data: DocData }>> {
+          const safeLimit = Math.min(Math.max(limitCount, 1), 200);
+          const snap = await fTx.get(
+            firestoreDb.collection(collectionPath).where(field, '==', value).limit(safeLimit)
+          );
           return snap.docs.map((d) => ({ id: d.id, data: d.data() as DocData }));
         },
         set(path: string, data: DocData): void {
@@ -66,112 +100,199 @@ function handleError(err: unknown): never {
   throw new HttpsError('internal', 'Unexpected server error');
 }
 
-export const previewEmiSchedule = onCall(async (req) => {
+function assertObjectPayload(data: unknown): Record<string, unknown> {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new DomainError('invalid-argument', 'Request payload must be a JSON object');
+  }
+  return data as Record<string, unknown>;
+}
+
+/**
+ * Authenticated EMI preview endpoint (protects against unauthenticated abuse).
+ */
+export const previewEmiSchedule = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return calculateEmiSchedule(req.data);
+    assertVerifiedAuth(toAuth(req));
+    const payload = assertObjectPayload(req.data);
+    return calculateEmiSchedule(payload as unknown as Parameters<typeof calculateEmiSchedule>[0]);
   } catch (err) {
     handleError(err);
   }
 });
 
-export const createOrganization = onCall(async (req) => {
+export const createOrganization = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.createOrganization(toAuth(req), req.data);
+    return await service.createOrganization(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createOrganization>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const inviteOrUpdateStaff = onCall(async (req) => {
+export const createBranch = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.inviteOrUpdateStaff(toAuth(req), req.data);
+    return await service.createBranch(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createBranch>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const createCustomer = onCall(async (req) => {
+export const inviteOrUpdateStaff = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.createCustomer(toAuth(req), req.data);
+    return await service.inviteOrUpdateStaff(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.inviteOrUpdateStaff>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const registerProductAndDevice = onCall(async (req) => {
+export const validateStaffSession = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.registerProductAndDevice(toAuth(req), req.data);
+    return await service.validateStaffSession(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.validateStaffSession>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const createSaleAtomic = onCall(async (req) => {
+export const createCustomer = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.createSaleAtomic(toAuth(req), req.data);
+    return await service.createCustomer(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createCustomer>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const createCustomerInvitation = onCall(async (req) => {
+export const addGuarantor = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.createCustomerInvitation(toAuth(req), req.data);
+    return await service.addGuarantor(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.addGuarantor>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const revokeCustomerInvitation = onCall(async (req) => {
+export const registerCustomerDocument = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    await service.revokeCustomerInvitation(toAuth(req), req.data);
+    return await service.registerCustomerDocument(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.registerCustomerDocument>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const registerProductAndDevice = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.registerProductAndDevice(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.registerProductAndDevice>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const createSaleAtomic = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.createSaleAtomic(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createSaleAtomic>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const createCustomerInvitation = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.createCustomerInvitation(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createCustomerInvitation>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const revokeCustomerInvitation = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    await service.revokeCustomerInvitation(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.revokeCustomerInvitation>[1]
+    );
     return { ok: true };
   } catch (err) {
     handleError(err);
   }
 });
 
-export const redeemCustomerInvitation = onCall(async (req) => {
+export const redeemCustomerInvitation = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.redeemCustomerInvitation(toAuth(req), req.data);
+    return await service.redeemCustomerInvitation(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.redeemCustomerInvitation>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const recordPayment = onCall(async (req) => {
+export const recordPayment = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.recordPayment(toAuth(req), req.data);
+    return await service.recordPayment(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.recordPayment>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const reversePayment = onCall(async (req) => {
+export const reversePayment = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.reversePayment(toAuth(req), req.data);
+    return await service.reversePayment(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.reversePayment>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const createOrResolveDispute = onCall(async (req) => {
+export const createOrResolveDispute = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.createOrResolveDispute(toAuth(req), req.data);
+    return await service.createOrResolveDispute(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.createOrResolveDispute>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const generateFinancialDocument = onCall(async (req) => {
+export const generateFinancialDocument = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    const result = await service.generateDocumentPdf(toAuth(req), req.data);
-    const agreement = await firestoreDb
-      .doc(`organizations/${req.data.organizationId}/agreements/${req.data.agreementId}`)
-      .get();
-    const customerId = agreement.get('customerId') as string;
-    const storagePath = `organizations/${req.data.organizationId}/customers/${customerId}/documents/${result.fileName}`;
-    await storageBucket.file(storagePath).save(result.pdfBuffer, {
+    const result = await service.generateDocumentPdf(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.generateDocumentPdf>[1]
+    );
+    await storageBucket.file(result.storagePath).save(result.pdfBuffer, {
       contentType: 'application/pdf',
       resumable: false,
       metadata: {
@@ -180,7 +301,7 @@ export const generateFinancialDocument = onCall(async (req) => {
     });
     return {
       fileName: result.fileName,
-      storagePath,
+      storagePath: result.storagePath,
       sizeBytes: result.pdfBuffer.byteLength,
     };
   } catch (err) {
@@ -188,17 +309,34 @@ export const generateFinancialDocument = onCall(async (req) => {
   }
 });
 
-export const upsertCompatibilityEntry = onCall(async (req) => {
+export const saveNotificationPreferences = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.upsertCompatibilityEntry(toAuth(req), req.data);
+    return await service.saveNotificationPreferences(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.saveNotificationPreferences>[1]
+    );
   } catch (err) {
     handleError(err);
   }
 });
 
-export const evaluateDeviceCompatibility = onCall(async (req) => {
+export const upsertCompatibilityEntry = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
   try {
-    return await service.evaluateDeviceCompatibility(toAuth(req), req.data);
+    return await service.upsertCompatibilityEntry(
+      toAuth(req),
+      assertObjectPayload(req.data) as unknown as Parameters<typeof service.upsertCompatibilityEntry>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const evaluateDeviceCompatibility = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await service.evaluateDeviceCompatibility(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof service.evaluateDeviceCompatibility>[1]
+    );
   } catch (err) {
     handleError(err);
   }

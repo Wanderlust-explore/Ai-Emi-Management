@@ -69,6 +69,12 @@ interface OfflineCacheDao {
     @Query("SELECT * FROM cached_installments WHERE agreementId = :agreementId AND ownerUid = :uid ORDER BY installmentNumber ASC")
     fun observeInstallments(agreementId: String, uid: String): Flow<List<CachedInstallmentEntity>>
 
+    @Query("SELECT * FROM cached_agreements WHERE ownerUid = :uid ORDER BY agreementNumber DESC")
+    suspend fun getAgreementsForUserOnce(uid: String): List<CachedAgreementEntity>
+
+    @Query("SELECT * FROM cached_installments WHERE agreementId = :agreementId AND ownerUid = :uid ORDER BY installmentNumber ASC")
+    suspend fun getInstallmentsOnce(agreementId: String, uid: String): List<CachedInstallmentEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAgreements(items: List<CachedAgreementEntity>)
 
@@ -91,7 +97,7 @@ interface OfflineCacheDao {
 @Database(
     entities = [CachedAgreementEntity::class, CachedInstallmentEntity::class],
     version = 1,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class EmiGuardDatabase : RoomDatabase() {
     abstract fun offlineCacheDao(): OfflineCacheDao
@@ -106,6 +112,9 @@ class UserPreferencesRepository @Inject constructor(
     private val themeKey = stringPreferencesKey("theme_mode")
     private val langKey = stringPreferencesKey("app_language")
     private val lockSafeNotifKey = booleanPreferencesKey("lock_screen_safe_notifications")
+    private val upcomingNotifKey = booleanPreferencesKey("upcoming_installment_reminders")
+    private val activeOrgKey = stringPreferencesKey("active_org_id")
+    private val activeBranchKey = stringPreferencesKey("active_branch_id")
     private val lastSyncKey = stringPreferencesKey("last_sync_iso")
 
     val themeMode: Flow<ThemeMode> = context.prefsDataStore.data.map { prefs ->
@@ -122,6 +131,18 @@ class UserPreferencesRepository @Inject constructor(
         prefs[lockSafeNotifKey] ?: true
     }
 
+    val upcomingRemindersEnabled: Flow<Boolean> = context.prefsDataStore.data.map { prefs ->
+        prefs[upcomingNotifKey] ?: true
+    }
+
+    val activeOrgId: Flow<String> = context.prefsDataStore.data.map { prefs ->
+        prefs[activeOrgKey] ?: "shivam-electronics"
+    }
+
+    val activeBranchId: Flow<String> = context.prefsDataStore.data.map { prefs ->
+        prefs[activeBranchKey] ?: "shivam-electronics-main"
+    }
+
     val lastSyncIso: Flow<String> = context.prefsDataStore.data.map { prefs ->
         prefs[lastSyncKey] ?: "Never"
     }
@@ -136,6 +157,17 @@ class UserPreferencesRepository @Inject constructor(
 
     suspend fun setLockScreenSafeNotifications(enabled: Boolean) {
         context.prefsDataStore.edit { it[lockSafeNotifKey] = enabled }
+    }
+
+    suspend fun setUpcomingRemindersEnabled(enabled: Boolean) {
+        context.prefsDataStore.edit { it[upcomingNotifKey] = enabled }
+    }
+
+    suspend fun setActiveTenant(orgId: String, branchId: String) {
+        context.prefsDataStore.edit {
+            it[activeOrgKey] = orgId
+            it[activeBranchKey] = branchId
+        }
     }
 
     suspend fun updateLastSync(iso: String) {

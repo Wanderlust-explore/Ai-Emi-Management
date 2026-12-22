@@ -59,12 +59,16 @@ data class NewSaleSubmission(
 fun NewSaleWizardScreen(
     customers: List<Customer>,
     devices: List<DeviceItem>,
-    onSubmitSale: (NewSaleSubmission) -> Unit
+    onSubmitSale: (NewSaleSubmission) -> Unit,
+    productPricesById: Map<String, Long> = emptyMap()
 ) {
     var step by remember { mutableIntStateOf(1) }
     var selectedCustomer by remember { mutableStateOf(customers.firstOrNull()) }
     var selectedDevice by remember { mutableStateOf(devices.firstOrNull { it.status == DeviceStatus.AVAILABLE }) }
-    var priceRupees by remember { mutableStateOf("20000") }
+    val catalogPricePaise = selectedDevice?.let { productPricesById[it.productId] }
+    var priceRupees by remember(catalogPricePaise) {
+        mutableStateOf(((catalogPricePaise ?: 20000_00L) / 100L).toString())
+    }
     var downPaymentRupees by remember { mutableStateOf("5000") }
     var annualRatePercent by remember { mutableStateOf("12") }
     var tenureMonths by remember { mutableStateOf("6") }
@@ -74,25 +78,36 @@ fun NewSaleWizardScreen(
     var kfsAccepted by remember { mutableStateOf(false) }
     val idempotencyKey = remember { "sale_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
 
-    val preview = remember(priceRupees, downPaymentRupees, annualRatePercent, tenureMonths, method) {
-        val price = (priceRupees.toLongOrNull() ?: 20000L) * 100L
-        val down = (downPaymentRupees.toLongOrNull() ?: 0L) * 100L
-        val rateBps = ((annualRatePercent.toDoubleOrNull() ?: 0.0) * 100.0).toInt()
-        val tenure = (tenureMonths.toIntOrNull() ?: 6).coerceIn(1, 60)
-        runCatching {
-            EmiCalculator.calculateSchedule(
-                EmiCalculationRequest(
-                    productPricePaise = price,
-                    downPaymentPaise = down,
-                    annualRateBps = rateBps,
-                    tenureMonths = tenure,
-                    processingFeePaise = 0L,
-                    method = method,
-                    firstDueDate = LocalDate.now().plusMonths(1),
-                    roundToRupee = true
+    val preview = remember(priceRupees, downPaymentRupees, annualRatePercent, tenureMonths, method, catalogPricePaise) {
+        val price = catalogPricePaise ?: ((priceRupees.toLongOrNull() ?: 0L) * 100L)
+        val down = (downPaymentRupees.toLongOrNull() ?: -1L) * 100L
+        val rateBps = ((annualRatePercent.toDoubleOrNull() ?: -1.0) * 100.0).toInt()
+        val tenure = tenureMonths.toIntOrNull() ?: 0
+        if (price <= 0L || down < 0L || down >= price || rateBps < 0 || tenure !in 1..60) {
+            null
+        } else {
+            runCatching {
+                EmiCalculator.calculateSchedule(
+                    EmiCalculationRequest(
+                        productPricePaise = price,
+                        downPaymentPaise = down,
+                        annualRateBps = if (method == InterestMethod.ZERO_INTEREST) 0 else rateBps,
+                        tenureMonths = tenure,
+                        processingFeePaise = 0L,
+                        method = method,
+                        firstDueDate = LocalDate.now().plusMonths(1),
+                        roundToRupee = true
+                    )
                 )
-            )
-        }.getOrNull()
+            }.getOrNull()
+        }
+    }
+
+    val canAdvance = when (step) {
+        1 -> selectedCustomer != null
+        2 -> selectedDevice != null
+        3 -> preview != null
+        else -> selectedCustomer != null && selectedDevice != null && agreementNumber.isNotBlank() && consentAccepted && kfsAccepted
     }
 
     Column(
@@ -111,6 +126,13 @@ fun NewSaleWizardScreen(
             1 -> {
                 Text("1. Select Customer & Consent", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                if (customers.isEmpty()) {
+                    Text(
+                        "Register a customer first before starting an EMI sale.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 customers.forEach { cust ->
                     Card(
                         onClick = { selectedCustomer = cust },
@@ -131,6 +153,13 @@ fun NewSaleWizardScreen(
                 Text("2. Select Available Inventory", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
                 val available = devices.filter { it.status == DeviceStatus.AVAILABLE }
+                if (available.isEmpty()) {
+                    Text(
+                        "No available stock items found. Add a device under Stock first.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
                 available.forEach { dev ->
                     Card(
                         onClick = { selectedDevice = dev },
@@ -148,7 +177,7 @@ fun NewSaleWizardScreen(
                 }
             }
             3 -> {
-                Text("3. Financing Terms & Live Preview", style = MaterialTheme.typography.titleMedium)
+                Text("3. Financing Terms & Estimate Preview", style = MaterialTheme.typography.titleMedium)
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = method == InterestMethod.FLAT_RATE, onClick = { method = InterestMethod.FLAT_RATE }, label = { Text("Flat") })
@@ -156,25 +185,62 @@ fun NewSaleWizardScreen(
                     FilterChip(selected = method == InterestMethod.ZERO_INTEREST, onClick = { method = InterestMethod.ZERO_INTEREST }, label = { Text("0% Promo") })
                 }
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
-                OutlinedTextField(value = priceRupees, onValueChange = { priceRupees = it }, label = { Text("Product Price (₹)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = priceRupees,
+                    onValueChange = { if (catalogPricePaise == null) priceRupees = it.filter { ch -> ch.isDigit() } },
+                    readOnly = catalogPricePaise != null,
+                    label = {
+                        Text(if (catalogPricePaise != null) "Product Price (₹) — Locked to Catalog" else "Estimate Price (₹) — Server Enforces Catalog Price")
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
-                OutlinedTextField(value = downPaymentRupees, onValueChange = { downPaymentRupees = it }, label = { Text("Down Payment (₹)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = downPaymentRupees,
+                    onValueChange = { downPaymentRupees = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Down Payment (₹)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
-                OutlinedTextField(value = annualRatePercent, onValueChange = { annualRatePercent = it }, label = { Text("Annual Interest Rate (%)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = if (method == InterestMethod.ZERO_INTEREST) "0" else annualRatePercent,
+                    onValueChange = { if (method != InterestMethod.ZERO_INTEREST) annualRatePercent = it },
+                    enabled = method != InterestMethod.ZERO_INTEREST,
+                    label = { Text("Annual Interest Rate (%)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
-                OutlinedTextField(value = tenureMonths, onValueChange = { tenureMonths = it }, label = { Text("Tenure (Months)") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = tenureMonths,
+                    onValueChange = { tenureMonths = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Tenure (1–60 Months)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
 
-                preview?.let { p ->
+                if (preview == null) {
+                    Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                    Text(
+                        "Enter a valid price, down payment less than price, non-negative rate, and tenure between 1 and 60 months.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                } else {
                     Spacer(modifier = Modifier.height(EmiGuardSpacing.Md))
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                     ) {
                         Column(modifier = Modifier.padding(EmiGuardSpacing.Md)) {
-                            Text("Principal: ${InrFormatter.formatPaise(p.principalPaise)}")
-                            Text("Total Interest: ${InrFormatter.formatPaise(p.totalInterestPaise)}")
-                            Text("Total Repayment: ${InrFormatter.formatPaise(p.totalRepaymentPaise)}", style = MaterialTheme.typography.titleMedium)
-                            Text("Monthly EMI: ${InrFormatter.formatPaise(p.regularInstallmentPaise)}")
+                            Text("Principal: ${InrFormatter.formatPaise(preview.principalPaise)}")
+                            Text("Total Interest: ${InrFormatter.formatPaise(preview.totalInterestPaise)}")
+                            Text("Total Repayment: ${InrFormatter.formatPaise(preview.totalRepaymentPaise)}", style = MaterialTheme.typography.titleMedium)
+                            Text("Monthly EMI: ${InrFormatter.formatPaise(preview.regularInstallmentPaise)}")
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                "Final payable amounts are calculated authoritatively on the server from the catalog product price.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }
@@ -219,9 +285,9 @@ fun NewSaleWizardScreen(
                             NewSaleSubmission(
                                 customerId = selectedCustomer!!.customerId,
                                 deviceId = selectedDevice!!.deviceId,
-                                agreementNumber = agreementNumber,
+                                agreementNumber = agreementNumber.trim(),
                                 downPaymentPaise = (downPaymentRupees.toLongOrNull() ?: 0L) * 100L,
-                                annualRateBps = ((annualRatePercent.toDoubleOrNull() ?: 0.0) * 100.0).toInt(),
+                                annualRateBps = if (method == InterestMethod.ZERO_INTEREST) 0 else ((annualRatePercent.toDoubleOrNull() ?: 0.0) * 100.0).toInt(),
                                 tenureMonths = (tenureMonths.toIntOrNull() ?: 6).coerceIn(1, 60),
                                 processingFeePaise = 0L,
                                 method = method,
@@ -233,7 +299,7 @@ fun NewSaleWizardScreen(
                         )
                     }
                 },
-                enabled = step < 4 || (selectedCustomer != null && selectedDevice != null && consentAccepted && kfsAccepted),
+                enabled = canAdvance,
                 modifier = Modifier.weight(1f)
             ) {
                 Text(if (step < 4) "Next" else "Create Atomic Sale")
@@ -241,3 +307,4 @@ fun NewSaleWizardScreen(
         }
     }
 }
+

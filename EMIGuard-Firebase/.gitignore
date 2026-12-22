@@ -15,12 +15,22 @@ signing.properties
 *.iml
 .DS_Store
 
-# Firebase secrets & local emulator state (never commit live configs with real secrets)
+# Environment files & private keys (never commit secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.log
+coverage/
+
+# Firebase secrets & local emulator state
 service-account*.json
 firebase-debug*.log
 firestore-debug*.log
 ui-debug*.log
 pubsub-debug*.log
+emulator-data/
 .firebase/
 functions/lib/
 functions/node_modules/
@@ -29,5 +39,9 @@ firebase/node_modules/
 # Keep template google-services files, ignore real developer credentials if copied locally
 app-admin/src/*/google-services.json
 app-customer/src/*/google-services.json
+google-services-dev.json
 !app-admin/src/*/google-services.example.json
 !app-customer/src/*/google-services.example.json
+
+# Keep audit CSVs/Markdown tracked; ignore generated zip archives
+docs/*.zip

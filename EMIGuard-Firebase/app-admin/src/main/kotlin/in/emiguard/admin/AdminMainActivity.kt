@@ -13,12 +13,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Inventory2
+import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Settings
@@ -26,14 +29,18 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -56,6 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.FirebaseException
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthProvider
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.lifecycle.HiltViewModel
 import `in`.emiguard.core.common.AppResult
@@ -71,26 +81,35 @@ import `in`.emiguard.core.firebase.EmiGuardFirebaseGateway
 import `in`.emiguard.core.model.Agreement
 import `in`.emiguard.core.model.AgreementStatus
 import `in`.emiguard.core.model.AuditLogEntry
+import `in`.emiguard.core.model.Branch
+import `in`.emiguard.core.model.CompatibilityRegistryEntry
 import `in`.emiguard.core.model.Customer
+import `in`.emiguard.core.model.CustomerDocumentRecord
 import `in`.emiguard.core.model.CustomerInvitationResult
 import `in`.emiguard.core.model.DailyCollectionSummary
 import `in`.emiguard.core.model.DashboardMetrics
+import `in`.emiguard.core.model.DeviceCapabilitySnapshot
 import `in`.emiguard.core.model.DeviceItem
+import `in`.emiguard.core.model.DisputeRecord
 import `in`.emiguard.core.model.DocumentKind
+import `in`.emiguard.core.model.Guarantor
 import `in`.emiguard.core.model.Installment
 import `in`.emiguard.core.model.PaymentMethod
 import `in`.emiguard.core.model.PaymentRecord
+import `in`.emiguard.core.model.PaymentStatus
+import `in`.emiguard.core.model.StaffMembership
+import `in`.emiguard.core.model.StaffRole
 import `in`.emiguard.core.model.ThemeMode
 import `in`.emiguard.core.network.NetworkMonitor
-import `in`.emiguard.core.model.CompatibilityRegistryEntry
-import `in`.emiguard.core.model.DeviceCapabilitySnapshot
 import `in`.emiguard.core.security.DeviceCompatibilityEngine
 import `in`.emiguard.core.security.DeviceRestrictionPolicy
 import `in`.emiguard.feature.agreements.AgreementDetailScreen
 import `in`.emiguard.feature.agreements.AgreementsListScreen
 import `in`.emiguard.feature.auth.AuthViewModel
+import `in`.emiguard.feature.auth.SessionVerificationStatus
 import `in`.emiguard.feature.auth.SignInScreen
 import `in`.emiguard.feature.compatibility.CompatibilityDashboardScreen
+import `in`.emiguard.feature.customers.CustomerDetailScreen
 import `in`.emiguard.feature.customers.CustomersListScreen
 import `in`.emiguard.feature.inventory.InventoryScreen
 import `in`.emiguard.feature.payments.PaymentsHistoryScreen
@@ -102,6 +121,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.Instant
+import java.time.LocalDate
+import java.util.UUID
 import javax.inject.Inject
 
 enum class AdminTab(val label: String, val icon: ImageVector) {
@@ -123,8 +145,15 @@ data class AdminDashboardState(
     val agreements: List<Agreement> = emptyList(),
     val payments: List<PaymentRecord> = emptyList(),
     val auditLogs: List<AuditLogEntry> = emptyList(),
+    val dailySummaries: List<DailyCollectionSummary> = emptyList(),
+    val branches: List<Branch> = emptyList(),
+    val staffMembers: List<StaffMembership> = emptyList(),
+    val disputes: List<DisputeRecord> = emptyList(),
     val compatibilityEntries: List<CompatibilityRegistryEntry> = emptyList(),
     val localDeviceSnapshot: DeviceCapabilitySnapshot? = null,
+    val selectedCustomer: Customer? = null,
+    val selectedCustomerGuarantors: List<Guarantor> = emptyList(),
+    val selectedCustomerDocuments: List<CustomerDocumentRecord> = emptyList(),
     val selectedAgreement: Agreement? = null,
     val selectedInstallments: List<Installment> = emptyList(),
     val inviteResult: CustomerInvitationResult? = null,
@@ -132,15 +161,31 @@ data class AdminDashboardState(
     val showSaleWizard: Boolean = false
 ) {
     val metrics: DashboardMetrics
-        get() = DashboardMetrics(
-            totalFinancedPaise = agreements.sumOf { it.totalRepaymentPaise },
-            totalOutstandingPaise = agreements.sumOf { it.outstandingPaise },
-            todayCollectionsPaise = payments.sumOf { it.amountPaise },
-            monthlyCollectionsPaise = payments.sumOf { it.amountPaise },
-            activeAgreements = agreements.count { it.status == AgreementStatus.ACTIVE },
-            overdueAgreements = agreements.count { it.status == AgreementStatus.OVERDUE },
-            completedAgreements = agreements.count { it.status == AgreementStatus.COMPLETED }
-        )
+        get() {
+            val todayKey = LocalDate.now().toString()
+            val monthPrefix = todayKey.take(7)
+            val verifiedPayments = payments.filter { it.status == PaymentStatus.VERIFIED }
+            val todayFromSummaries = dailySummaries.firstOrNull { it.dateKey == todayKey }?.totalCollectedPaise
+            val monthFromSummaries = dailySummaries
+                .filter { it.dateKey.startsWith(monthPrefix) }
+                .sumOf { it.totalCollectedPaise }
+            val todayPaise = todayFromSummaries
+                ?: verifiedPayments.filter { it.recordedAt.startsWith(todayKey) }.sumOf { it.amountPaise }
+            val monthPaise = if (dailySummaries.any { it.dateKey.startsWith(monthPrefix) }) {
+                monthFromSummaries
+            } else {
+                verifiedPayments.filter { it.recordedAt.startsWith(monthPrefix) }.sumOf { it.amountPaise }
+            }
+            return DashboardMetrics(
+                totalFinancedPaise = agreements.sumOf { it.totalRepaymentPaise },
+                totalOutstandingPaise = agreements.sumOf { it.outstandingPaise },
+                todayCollectionsPaise = todayPaise,
+                monthlyCollectionsPaise = monthPaise,
+                activeAgreements = agreements.count { it.status == AgreementStatus.ACTIVE },
+                overdueAgreements = agreements.count { it.status == AgreementStatus.OVERDUE },
+                completedAgreements = agreements.count { it.status == AgreementStatus.COMPLETED }
+            )
+        }
 }
 
 @HiltViewModel
@@ -152,6 +197,14 @@ class AdminMainViewModel @Inject constructor(
 ) : ViewModel() {
     private val _state = MutableStateFlow(AdminDashboardState())
     val state: StateFlow<AdminDashboardState> = _state.asStateFlow()
+
+    fun setActiveTenant(orgId: String, branchId: String? = null) {
+        val cleanOrg = orgId.trim().lowercase().ifBlank { return }
+        val cleanBranch = branchId?.trim()?.ifBlank { null } ?: "$cleanOrg-main"
+        _state.update { it.copy(orgId = cleanOrg, branchId = cleanBranch, selectedCustomer = null, selectedAgreement = null) }
+        viewModelScope.launch { prefs.setActiveTenant(cleanOrg, cleanBranch) }
+        refreshAll()
+    }
 
     fun runLocalCompatibilityCheck() {
         val snap = compatibilityEngine.detectCapabilities(
@@ -171,7 +224,14 @@ class AdminMainViewModel @Inject constructor(
             val agrs = (gateway.listAgreements(orgId) as? AppResult.Success)?.data ?: emptyList()
             val pays = (gateway.listPayments(orgId) as? AppResult.Success)?.data ?: emptyList()
             val logs = (gateway.listAuditLogs(orgId) as? AppResult.Success)?.data ?: emptyList()
+            val summaries = (gateway.listDailyCollectionSummaries(orgId) as? AppResult.Success)?.data ?: emptyList()
+            val branches = (gateway.listBranches(orgId) as? AppResult.Success)?.data ?: emptyList()
+            val staff = (gateway.listStaffMembers(orgId) as? AppResult.Success)?.data ?: emptyList()
+            val disputes = (gateway.listDisputes(orgId) as? AppResult.Success)?.data ?: emptyList()
             val compat = (gateway.listCompatibilityRegistry(orgId) as? AppResult.Success)?.data ?: emptyList()
+            if (cust.isNotEmpty() || agrs.isNotEmpty() || pays.isNotEmpty()) {
+                prefs.updateLastSync(Instant.now().toString().take(16).replace('T', ' '))
+            }
             _state.update {
                 it.copy(
                     customers = cust,
@@ -179,9 +239,65 @@ class AdminMainViewModel @Inject constructor(
                     agreements = agrs,
                     payments = pays,
                     auditLogs = logs,
+                    dailySummaries = summaries,
+                    branches = branches,
+                    staffMembers = staff,
+                    disputes = disputes,
                     compatibilityEntries = compat
                 )
             }
+        }
+    }
+
+    fun selectCustomer(customer: Customer?) {
+        _state.update {
+            it.copy(
+                selectedCustomer = customer,
+                selectedCustomerGuarantors = emptyList(),
+                selectedCustomerDocuments = emptyList()
+            )
+        }
+        if (customer != null) {
+            viewModelScope.launch {
+                val guarantors = (gateway.listGuarantors(_state.value.orgId, customer.customerId) as? AppResult.Success)?.data ?: emptyList()
+                val docs = (gateway.listCustomerDocuments(_state.value.orgId, customer.customerId) as? AppResult.Success)?.data ?: emptyList()
+                _state.update { it.copy(selectedCustomerGuarantors = guarantors, selectedCustomerDocuments = docs) }
+            }
+        }
+    }
+
+    fun addGuarantor(fullName: String, phone: String, relationship: String, consentCaptured: Boolean) {
+        val customer = _state.value.selectedCustomer ?: return
+        viewModelScope.launch {
+            val res = gateway.callAddGuarantor(
+                orgId = _state.value.orgId,
+                customerId = customer.customerId,
+                fullName = fullName,
+                phone = phone,
+                relationship = relationship,
+                consentCaptured = consentCaptured
+            )
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Guarantor saved." else (res as AppResult.Error).message)
+            }
+            if (res is AppResult.Success) selectCustomer(customer)
+        }
+    }
+
+    fun registerCustomerDocument(kind: String, fileName: String, storagePath: String) {
+        val customer = _state.value.selectedCustomer ?: return
+        viewModelScope.launch {
+            val res = gateway.callRegisterCustomerDocument(
+                orgId = _state.value.orgId,
+                customerId = customer.customerId,
+                kind = kind,
+                fileName = fileName,
+                storagePath = storagePath
+            )
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Document metadata registered." else (res as AppResult.Error).message)
+            }
+            if (res is AppResult.Success) selectCustomer(customer)
         }
     }
 
@@ -299,11 +415,62 @@ class AdminMainViewModel @Inject constructor(
         }
     }
 
-    fun reversePayment(paymentId: String, reason: String) {
+    fun reversePaymentWithKey(paymentId: String, reason: String, idempotencyKey: String) {
         viewModelScope.launch {
-            val res = gateway.callReversePayment(_state.value.orgId, paymentId, reason)
+            val res = gateway.callReversePayment(_state.value.orgId, paymentId, reason, idempotencyKey)
             _state.update {
                 it.copy(statusMessage = if (res is AppResult.Success) "Payment reversed & logged." else (res as AppResult.Error).message)
+            }
+            refreshAll()
+        }
+    }
+
+    fun reversePayment(paymentId: String, reason: String) {
+        reversePaymentWithKey(paymentId, reason, "rev_${UUID.randomUUID().toString().replace("-", "").take(16)}")
+    }
+
+    fun resolveDispute(dispute: DisputeRecord, resolutionNote: String) {
+        viewModelScope.launch {
+            val res = gateway.callResolveDispute(_state.value.orgId, dispute.agreementId, dispute.disputeId, resolutionNote)
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Dispute resolved and logged." else (res as AppResult.Error).message)
+            }
+            refreshAll()
+        }
+    }
+
+    fun createOrganization(orgId: String, name: String, gstin: String) {
+        viewModelScope.launch {
+            val res = gateway.callCreateOrganization(orgId.trim().lowercase(), name.trim(), gstin.trim())
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Organization created." else (res as AppResult.Error).message)
+            }
+            if (res is AppResult.Success) setActiveTenant(orgId.trim().lowercase())
+        }
+    }
+
+    fun createBranch(branchId: String, name: String, code: String, address: String) {
+        viewModelScope.launch {
+            val res = gateway.callCreateBranch(_state.value.orgId, branchId.trim(), name.trim(), code.trim(), address.trim())
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Branch created." else (res as AppResult.Error).message)
+            }
+            refreshAll()
+        }
+    }
+
+    fun inviteOrUpdateStaff(targetUid: String, displayName: String, role: StaffRole, status: String) {
+        viewModelScope.launch {
+            val res = gateway.callInviteOrUpdateStaff(
+                orgId = _state.value.orgId,
+                targetUid = targetUid.trim(),
+                role = role,
+                status = status,
+                displayName = displayName.trim().ifBlank { targetUid.trim() },
+                branchIds = listOf(_state.value.branchId)
+            )
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Staff membership updated." else (res as AppResult.Error).message)
             }
             refreshAll()
         }
@@ -332,6 +499,20 @@ class AdminMainViewModel @Inject constructor(
             }
         }
     }
+
+    fun generateReceiptPdf(payment: PaymentRecord) {
+        viewModelScope.launch {
+            val res = gateway.callGenerateDocument(
+                _state.value.orgId,
+                payment.agreementId,
+                DocumentKind.PAYMENT_RECEIPT,
+                paymentId = payment.paymentId
+            )
+            _state.update {
+                it.copy(statusMessage = if (res is AppResult.Success) "Receipt PDF generated in private Storage." else (res as AppResult.Error).message)
+            }
+        }
+    }
 }
 
 @AndroidEntryPoint
@@ -345,9 +526,33 @@ class AdminMainActivity : ComponentActivity() {
             val authState by authVm.state.collectAsState()
             val uiState by adminVm.state.collectAsState()
             val themeMode by adminVm.prefs.themeMode.collectAsState(initial = ThemeMode.SYSTEM)
+            val savedOrgId by adminVm.prefs.activeOrgId.collectAsState(initial = "shivam-electronics")
+            val savedBranchId by adminVm.prefs.activeBranchId.collectAsState(initial = "shivam-electronics-main")
             val isOnline by adminVm.networkMonitor.observeIsOnline().collectAsState(initial = true)
             val lastSync by adminVm.prefs.lastSyncIso.collectAsState(initial = "Never")
             val widthSizeClass = calculateWindowSizeClass(this).widthSizeClass
+
+            val sendPhoneOtp: (String) -> Unit = { phone ->
+                authVm.setOtpSending()
+                val options = authVm.createPhoneAuthOptions(
+                    phoneNumberE164 = phone,
+                    activity = this,
+                    callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+                        override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+                            authVm.signInWithPhoneCredential(credential, requireStaffRole = true)
+                        }
+
+                        override fun onVerificationFailed(e: FirebaseException) {
+                            authVm.onOtpError(e.message ?: "Phone verification failed.")
+                        }
+
+                        override fun onCodeSent(verificationId: String, token: PhoneAuthProvider.ForceResendingToken) {
+                            authVm.onOtpCodeSent(verificationId)
+                        }
+                    }
+                )
+                PhoneAuthProvider.verifyPhoneNumber(options)
+            }
 
             EmiGuardTheme(themeMode = themeMode) {
                 if (!authState.isSignedIn) {
@@ -358,18 +563,32 @@ class AdminMainActivity : ComponentActivity() {
                         showCustomerOnboarding = false,
                         onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = true) },
                         onForgotPassword = authVm::sendPasswordReset,
-                        onRedeemInvite = { _, _, _ -> }
+                        onRedeemInvite = { _, _, _ -> },
+                        onSendPhoneOtp = sendPhoneOtp,
+                        onVerifyPhoneOtp = { code -> authVm.verifyOtpCode(code, requireStaffRole = true) }
                     )
                 } else {
-                    LaunchedEffect(authState.userUid) { adminVm.refreshAll() }
+                    LaunchedEffect(authState.userUid, savedOrgId, savedBranchId) {
+                        adminVm.setActiveTenant(savedOrgId, savedBranchId)
+                        authVm.verifyCurrentSession(requireStaffRole = true, orgId = savedOrgId)
+                    }
+                    val isSessionAuthorized = authState.verificationStatus == SessionVerificationStatus.AUTHORIZED
+                    val role = authState.membership?.role
                     AdminShell(
                         isExpanded = widthSizeClass != WindowWidthSizeClass.Compact,
                         isOnline = isOnline,
                         lastSync = lastSync,
                         uiState = uiState,
-                        canReverse = authState.membership?.role?.canReversePayment() == true,
+                        isSessionAuthorized = isSessionAuthorized,
+                        canReverse = isSessionAuthorized && role?.canReversePayment() == true,
+                        canManageStaff = isSessionAuthorized && role?.canManageStaff() == true,
+                        canManageDisputes = isSessionAuthorized && role?.canManageDisputes() == true,
                         themeMode = themeMode,
                         onThemeChange = adminVm::setTheme,
+                        onSwitchOrg = { newOrg ->
+                            adminVm.setActiveTenant(newOrg)
+                            authVm.switchOrganization(newOrg, requireStaffRole = true)
+                        },
                         onSignOut = authVm::signOut,
                         adminVm = adminVm
                     )
@@ -379,19 +598,25 @@ class AdminMainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AdminShell(
     isExpanded: Boolean,
     isOnline: Boolean,
     lastSync: String,
     uiState: AdminDashboardState,
+    isSessionAuthorized: Boolean,
     canReverse: Boolean,
+    canManageStaff: Boolean,
+    canManageDisputes: Boolean,
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit,
+    onSwitchOrg: (String) -> Unit,
     onSignOut: () -> Unit,
     adminVm: AdminMainViewModel
 ) {
     var activeTab by remember { mutableStateOf(AdminTab.DASHBOARD) }
+    var showMoreSheet by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(uiState.statusMessage) {
@@ -404,6 +629,18 @@ private fun AdminShell(
     val content: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxSize()) {
             OfflineStatusBanner(isOnline = isOnline, lastSyncLabel = lastSync)
+            if (!isSessionAuthorized) {
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = EmiGuardSpacing.Lg, vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
+                ) {
+                    Text(
+                        "Session verification pending/limited. Privileged actions stay paused until authorized.",
+                        modifier = Modifier.padding(EmiGuardSpacing.Sm),
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
             Box(modifier = Modifier.weight(1f)) {
                 if (uiState.showSaleWizard) {
                     NewSaleWizardScreen(
@@ -423,17 +660,35 @@ private fun AdminShell(
                         onGenerateInviteQr = { adminVm.generateInviteQr(uiState.selectedAgreement) },
                         onDownloadPdf = { adminVm.generatePdf(uiState.selectedAgreement) }
                     )
+                } else if (uiState.selectedCustomer != null) {
+                    val cust = uiState.selectedCustomer
+                    CustomerDetailScreen(
+                        customer = cust,
+                        agreements = uiState.agreements.filter { it.customerId == cust.customerId },
+                        guarantors = uiState.selectedCustomerGuarantors,
+                        documents = uiState.selectedCustomerDocuments,
+                        onBack = { adminVm.selectCustomer(null) },
+                        onSelectAgreement = { agr ->
+                            adminVm.selectCustomer(null)
+                            adminVm.selectAgreement(agr)
+                        },
+                        onAddGuarantor = adminVm::addGuarantor,
+                        onRegisterDocument = adminVm::registerCustomerDocument
+                    )
                 } else {
                     when (activeTab) {
                         AdminTab.DASHBOARD -> AdminDashboardContent(
                             uiState = uiState,
+                            canManageDisputes = canManageDisputes,
                             onNewSale = { adminVm.toggleSaleWizard(true) },
-                            onGoPayments = { activeTab = AdminTab.PAYMENTS }
+                            onGoPayments = { activeTab = AdminTab.PAYMENTS },
+                            onOpenInventory = { activeTab = AdminTab.INVENTORY },
+                            onResolveDispute = adminVm::resolveDispute
                         )
                         AdminTab.CUSTOMERS -> CustomersListScreen(
                             customers = uiState.customers,
                             onAddCustomer = adminVm::addCustomer,
-                            onSelectCustomer = {}
+                            onSelectCustomer = adminVm::selectCustomer
                         )
                         AdminTab.INVENTORY -> InventoryScreen(
                             devices = uiState.devices,
@@ -445,10 +700,13 @@ private fun AdminShell(
                         )
                         AdminTab.PAYMENTS -> PaymentsHistoryScreen(
                             payments = uiState.payments,
-                            isAdmin = true,
+                            isAdmin = isSessionAuthorized,
                             canReverse = canReverse,
                             onRecordPayment = adminVm::recordPayment,
-                            onReversePayment = adminVm::reversePayment
+                            onReversePayment = adminVm::reversePayment,
+                            agreements = uiState.agreements,
+                            onReversePaymentWithKey = adminVm::reversePaymentWithKey,
+                            onDownloadReceipt = adminVm::generateReceiptPdf
                         )
                         AdminTab.COMPATIBILITY -> CompatibilityDashboardScreen(
                             localDeviceSnapshot = uiState.localDeviceSnapshot,
@@ -458,15 +716,29 @@ private fun AdminShell(
                         )
                         AdminTab.REPORTS -> ReportsAndAuditScreen(
                             metrics = uiState.metrics,
-                            summaries = listOf(
-                                DailyCollectionSummary("Today", uiState.orgId, uiState.metrics.todayCollectionsPaise, uiState.payments.size, 0L)
-                            ),
+                            summaries = uiState.dailySummaries.ifEmpty {
+                                listOf(
+                                    DailyCollectionSummary(
+                                        dateKey = LocalDate.now().toString(),
+                                        organizationId = uiState.orgId,
+                                        totalCollectedPaise = uiState.metrics.todayCollectionsPaise,
+                                        paymentCount = uiState.payments.count { it.status == PaymentStatus.VERIFIED },
+                                        reversalPaise = uiState.payments.filter { it.status == PaymentStatus.REVERSED }.sumOf { it.amountPaise }
+                                    )
+                                )
+                            },
                             auditLogs = uiState.auditLogs
                         )
                         AdminTab.SETTINGS -> AdminSettingsScreen(
+                            uiState = uiState,
+                            canManageStaff = canManageStaff,
                             themeMode = themeMode,
                             onThemeChange = onThemeChange,
                             onOpenCompatibility = { activeTab = AdminTab.COMPATIBILITY },
+                            onSwitchOrg = onSwitchOrg,
+                            onCreateOrganization = adminVm::createOrganization,
+                            onCreateBranch = adminVm::createBranch,
+                            onInviteOrUpdateStaff = adminVm::inviteOrUpdateStaff,
                             onSignOut = onSignOut
                         )
                     }
@@ -480,18 +752,26 @@ private fun AdminShell(
         bottomBar = {
             if (!isExpanded) {
                 NavigationBar {
-                    listOf(AdminTab.DASHBOARD, AdminTab.CUSTOMERS, AdminTab.AGREEMENTS, AdminTab.PAYMENTS, AdminTab.SETTINGS).forEach { tab ->
+                    listOf(AdminTab.DASHBOARD, AdminTab.CUSTOMERS, AdminTab.AGREEMENTS, AdminTab.PAYMENTS).forEach { tab ->
                         NavigationBarItem(
-                            selected = activeTab == tab && !uiState.showSaleWizard && uiState.selectedAgreement == null,
+                            selected = activeTab == tab && !uiState.showSaleWizard && uiState.selectedAgreement == null && uiState.selectedCustomer == null,
                             onClick = {
                                 adminVm.toggleSaleWizard(false)
                                 adminVm.selectAgreement(null)
+                                adminVm.selectCustomer(null)
                                 activeTab = tab
                             },
                             icon = { Icon(tab.icon, contentDescription = tab.label) },
                             label = { Text(tab.label, maxLines = 1) }
                         )
                     }
+                    val moreSelected = activeTab in setOf(AdminTab.INVENTORY, AdminTab.REPORTS, AdminTab.COMPATIBILITY, AdminTab.SETTINGS)
+                    NavigationBarItem(
+                        selected = moreSelected,
+                        onClick = { showMoreSheet = true },
+                        icon = { Icon(Icons.Outlined.MoreHoriz, contentDescription = "More") },
+                        label = { Text("More", maxLines = 1) }
+                    )
                 }
             }
         }
@@ -501,10 +781,11 @@ private fun AdminShell(
                 NavigationRail {
                     AdminTab.entries.forEach { tab ->
                         NavigationRailItem(
-                            selected = activeTab == tab && !uiState.showSaleWizard && uiState.selectedAgreement == null,
+                            selected = activeTab == tab && !uiState.showSaleWizard && uiState.selectedAgreement == null && uiState.selectedCustomer == null,
                             onClick = {
                                 adminVm.toggleSaleWizard(false)
                                 adminVm.selectAgreement(null)
+                                adminVm.selectCustomer(null)
                                 activeTab = tab
                             },
                             icon = { Icon(tab.icon, contentDescription = tab.label) },
@@ -516,6 +797,30 @@ private fun AdminShell(
             }
         } else {
             Box(modifier = Modifier.fillMaxSize().padding(padding)) { content() }
+        }
+    }
+
+    if (showMoreSheet) {
+        ModalBottomSheet(onDismissRequest = { showMoreSheet = false }) {
+            Column(modifier = Modifier.padding(bottom = EmiGuardSpacing.Lg)) {
+                listOf(AdminTab.INVENTORY, AdminTab.REPORTS, AdminTab.COMPATIBILITY, AdminTab.SETTINGS).forEach { tab ->
+                    androidx.compose.material3.Surface(
+                        onClick = {
+                            adminVm.toggleSaleWizard(false)
+                            adminVm.selectAgreement(null)
+                            adminVm.selectCustomer(null)
+                            activeTab = tab
+                            showMoreSheet = false
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        ListItem(
+                            headlineContent = { Text(tab.label) },
+                            leadingContent = { Icon(tab.icon, contentDescription = tab.label) }
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -542,17 +847,38 @@ private fun AdminShell(
 @Composable
 private fun AdminDashboardContent(
     uiState: AdminDashboardState,
+    canManageDisputes: Boolean,
     onNewSale: () -> Unit,
-    onGoPayments: () -> Unit
+    onGoPayments: () -> Unit,
+    onOpenInventory: () -> Unit,
+    onResolveDispute: (DisputeRecord, String) -> Unit
 ) {
     val m = uiState.metrics
+    val openDisputes = remember(uiState.disputes) { uiState.disputes.filter { it.status == "OPEN" } }
+    var resolveTarget by remember { mutableStateOf<DisputeRecord?>(null) }
+
+    val chartLabels = remember(uiState.dailySummaries) {
+        if (uiState.dailySummaries.isNotEmpty()) {
+            uiState.dailySummaries.takeLast(7).map { it.dateKey.takeLast(5) }
+        } else {
+            listOf(LocalDate.now().toString().takeLast(5))
+        }
+    }
+    val chartValues = remember(uiState.dailySummaries, m.todayCollectionsPaise) {
+        if (uiState.dailySummaries.isNotEmpty()) {
+            uiState.dailySummaries.takeLast(7).map { it.totalCollectedPaise }
+        } else {
+            listOf(m.todayCollectionsPaise)
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)
     ) {
         item {
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Md))
-            Text("Shivam Electronics", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Text("${uiState.orgId} • ${uiState.branchId}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             Text("Admin Dashboard", style = MaterialTheme.typography.headlineMedium)
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
@@ -566,28 +892,102 @@ private fun AdminDashboardContent(
             }
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
+                MetricCard("Today", InrFormatter.formatPaise(m.todayCollectionsPaise), "Net verified", modifier = Modifier.weight(1f))
+                MetricCard("This Month", InrFormatter.formatPaise(m.monthlyCollectionsPaise), "Net verified", modifier = Modifier.weight(1f))
+            }
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
                 Button(onClick = onNewSale, modifier = Modifier.weight(1f)) { Text("New EMI Sale") }
                 OutlinedButton(onClick = onGoPayments, modifier = Modifier.weight(1f)) { Text("Collect EMI") }
             }
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Xs))
+            OutlinedButton(onClick = onOpenInventory, modifier = Modifier.fillMaxWidth()) {
+                Text("Manage Stock & IMEI Inventory")
+            }
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
             CollectionTrendChart(
-                labels = listOf("W1", "W2", "W3", "W4"),
-                valuesPaise = listOf(m.todayCollectionsPaise / 4, m.todayCollectionsPaise / 2, m.todayCollectionsPaise / 3, m.todayCollectionsPaise)
+                labels = chartLabels,
+                valuesPaise = chartValues
             )
-            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+            if (openDisputes.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) {
+                    Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Open Disputes (${openDisputes.size})", style = MaterialTheme.typography.titleMedium)
+                        openDisputes.take(5).forEach { dispute ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(dispute.reason, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                                if (canManageDisputes) {
+                                    TextButton(onClick = { resolveTarget = dispute }) { Text("Resolve") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Md))
         }
+    }
+
+    resolveTarget?.let { target ->
+        var note by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { resolveTarget = null },
+            title = { Text("Resolve Dispute") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(target.reason, style = MaterialTheme.typography.bodyMedium)
+                    OutlinedTextField(
+                        value = note,
+                        onValueChange = { note = it },
+                        label = { Text("Resolution note (min 5 chars)") }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = note.trim().length >= 5,
+                    onClick = {
+                        onResolveDispute(target, note.trim())
+                        resolveTarget = null
+                    }
+                ) { Text("Mark Resolved") }
+            },
+            dismissButton = { TextButton(onClick = { resolveTarget = null }) { Text("Cancel") } }
+        )
     }
 }
 
 @Composable
 private fun AdminSettingsScreen(
+    uiState: AdminDashboardState,
+    canManageStaff: Boolean,
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit,
     onOpenCompatibility: () -> Unit,
+    onSwitchOrg: (String) -> Unit,
+    onCreateOrganization: (String, String, String) -> Unit,
+    onCreateBranch: (String, String, String, String) -> Unit,
+    onInviteOrUpdateStaff: (String, String, StaffRole, String) -> Unit,
     onSignOut: () -> Unit
 ) {
+    var showOrgDialog by remember { mutableStateOf(false) }
+    var showBranchDialog by remember { mutableStateOf(false) }
+    var showStaffDialog by remember { mutableStateOf(false) }
+    var orgSwitchInput by remember(uiState.orgId) { mutableStateOf(uiState.orgId) }
+
     Column(
-        modifier = Modifier.fillMaxSize().padding(EmiGuardSpacing.Lg),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Md)
     ) {
         Text("Settings & Security", style = MaterialTheme.typography.headlineMedium)
@@ -597,6 +997,50 @@ private fun AdminSettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemeMode.entries.forEach { mode ->
                         FilterChip(selected = themeMode == mode, onClick = { onThemeChange(mode) }, label = { Text(mode.name) })
+                    }
+                }
+            }
+        }
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+            Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Organization & Branches", style = MaterialTheme.typography.titleMedium)
+                OutlinedTextField(
+                    value = orgSwitchInput,
+                    onValueChange = { orgSwitchInput = it },
+                    label = { Text("Active Organization ID") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onSwitchOrg(orgSwitchInput) }, modifier = Modifier.weight(1f)) {
+                        Text("Switch Org")
+                    }
+                    if (canManageStaff) {
+                        Button(onClick = { showOrgDialog = true }, modifier = Modifier.weight(1f)) {
+                            Text("New Org")
+                        }
+                    }
+                }
+                Text("Branches (${uiState.branches.size})", style = MaterialTheme.typography.labelLarge)
+                uiState.branches.forEach { b ->
+                    Text("${b.name} (${b.code}) — ${b.address}", style = MaterialTheme.typography.bodySmall)
+                }
+                if (canManageStaff) {
+                    OutlinedButton(onClick = { showBranchDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Add Branch")
+                    }
+                }
+            }
+        }
+        if (canManageStaff) {
+            Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Staff Access (${uiState.staffMembers.size})", style = MaterialTheme.typography.titleMedium)
+                    uiState.staffMembers.forEach { member ->
+                        Text("${member.displayName} • ${member.role.name} (${member.status})", style = MaterialTheme.typography.bodySmall)
+                    }
+                    OutlinedButton(onClick = { showStaffDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text("Add / Revoke Staff")
                     }
                 }
             }
@@ -618,5 +1062,89 @@ private fun AdminSettingsScreen(
         OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
             Text("Sign Out & Clear Local Cache")
         }
+    }
+
+    if (showOrgDialog) {
+        var newId by remember { mutableStateOf("") }
+        var newName by remember { mutableStateOf("") }
+        var newGstin by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showOrgDialog = false },
+            title = { Text("Create Retailer Organization") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = newId, onValueChange = { newId = it }, label = { Text("Org Slug ID") }, singleLine = true)
+                    OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("Shop Name") }, singleLine = true)
+                    OutlinedTextField(value = newGstin, onValueChange = { newGstin = it }, label = { Text("GSTIN (optional)") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                Button(enabled = newId.isNotBlank() && newName.isNotBlank(), onClick = {
+                    onCreateOrganization(newId, newName, newGstin)
+                    showOrgDialog = false
+                }) { Text("Create") }
+            },
+            dismissButton = { TextButton(onClick = { showOrgDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showBranchDialog) {
+        var bId by remember { mutableStateOf("") }
+        var bName by remember { mutableStateOf("") }
+        var bCode by remember { mutableStateOf("") }
+        var bAddress by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showBranchDialog = false },
+            title = { Text("Add Branch") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = bId, onValueChange = { bId = it }, label = { Text("Branch ID") }, singleLine = true)
+                    OutlinedTextField(value = bName, onValueChange = { bName = it }, label = { Text("Branch Name") }, singleLine = true)
+                    OutlinedTextField(value = bCode, onValueChange = { bCode = it }, label = { Text("Code (e.g. MAIN)") }, singleLine = true)
+                    OutlinedTextField(value = bAddress, onValueChange = { bAddress = it }, label = { Text("Address") })
+                }
+            },
+            confirmButton = {
+                Button(enabled = bId.isNotBlank() && bName.isNotBlank() && bCode.isNotBlank(), onClick = {
+                    onCreateBranch(bId, bName, bCode, bAddress)
+                    showBranchDialog = false
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { showBranchDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showStaffDialog) {
+        var targetUid by remember { mutableStateOf("") }
+        var displayName by remember { mutableStateOf("") }
+        var selectedRole by remember { mutableStateOf(StaffRole.SALES_EXECUTIVE) }
+        var selectedStatus by remember { mutableStateOf("ACTIVE") }
+        AlertDialog(
+            onDismissRequest = { showStaffDialog = false },
+            title = { Text("Add / Update Staff") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = targetUid, onValueChange = { targetUid = it }, label = { Text("Firebase User UID") }, singleLine = true)
+                    OutlinedTextField(value = displayName, onValueChange = { displayName = it }, label = { Text("Display Name") }, singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(StaffRole.BRANCH_MANAGER, StaffRole.SALES_EXECUTIVE, StaffRole.ACCOUNTANT).forEach { r ->
+                            FilterChip(selected = selectedRole == r, onClick = { selectedRole = r }, label = { Text(r.name.take(5)) })
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("ACTIVE", "REVOKED").forEach { st ->
+                            FilterChip(selected = selectedStatus == st, onClick = { selectedStatus = st }, label = { Text(st) })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(enabled = targetUid.isNotBlank(), onClick = {
+                    onInviteOrUpdateStaff(targetUid, displayName, selectedRole, selectedStatus)
+                    showStaffDialog = false
+                }) { Text("Apply") }
+            },
+            dismissButton = { TextButton(onClick = { showStaffDialog = false }) { Text("Cancel") } }
+        )
     }
 }

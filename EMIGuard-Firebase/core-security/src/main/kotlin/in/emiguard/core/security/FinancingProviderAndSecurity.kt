@@ -84,23 +84,43 @@ class SimulatedFinancingProvider @Inject constructor() : FinancingProviderAdapte
 /**
  * Validates customer QR invitation URIs strictly for account-linking format.
  * Rejects QR codes containing sensitive PII or OS-management provisioning commands.
+ * Matches backend parseAndValidateQrInvitePayload() rules exactly.
  */
 object QrInviteParser {
     data class ParsedInvite(val organizationId: String, val inviteCode: String)
 
+    private val forbiddenTokens = listOf(
+        "provisioning",
+        "dpc",
+        "admin_component",
+        "phone=",
+        "email=",
+        "aadhaar",
+        "pan=",
+        "amount="
+    )
+
     fun parse(rawPayload: String): ParsedInvite? {
         val trimmed = rawPayload.trim()
-        if (trimmed.startsWith("emiguard://invite?")) {
-            val query = trimmed.substringAfter("invite?")
-            val params = query.split("&").mapNotNull { part ->
-                val idx = part.indexOf('=')
-                if (idx <= 0) null
-                else part.substring(0, idx) to part.substring(idx + 1)
-            }.toMap()
-            val org = params["org"]?.takeIf { it.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$")) } ?: return null
-            val code = params["code"]?.uppercase()?.takeIf { it.matches(Regex("^EG-[A-Z0-9]{6,16}$")) } ?: return null
-            return ParsedInvite(organizationId = org, inviteCode = code)
+        if (!trimmed.startsWith("emiguard://invite?")) return null
+        val lower = trimmed.lowercase()
+        if (forbiddenTokens.any { lower.contains(it) }) return null
+
+        val query = trimmed.substringAfter("invite?")
+        val params = mutableMapOf<String, String>()
+        for (part in query.split("&")) {
+            val idx = part.indexOf('=')
+            if (idx <= 0) continue
+            val key = part.substring(0, idx)
+            val value = part.substring(idx + 1)
+            if (key != "org" && key != "code") return null
+            params[key] = value
         }
-        return null
+        val org = params["org"]?.takeIf { it.matches(Regex("^[a-zA-Z0-9_\\-]{1,128}$")) } ?: return null
+        val code = params["code"]?.uppercase()?.takeIf { it.matches(Regex("^EG-[A-Z0-9]{8,40}$")) } ?: return null
+        return ParsedInvite(organizationId = org, inviteCode = code)
     }
+
+    fun isValidManualCode(rawCode: String): Boolean =
+        rawCode.trim().uppercase().matches(Regex("^EG-[A-Z0-9]{8,40}$"))
 }

@@ -335,3 +335,25 @@ data class DashboardMetrics(
     val completedAgreements: Int = 0,
     val upcomingInstallmentsCount: Int = 0
 )
+
+@Serializable
+data class CustomerDocumentRecord(
+    val documentId: String,
+    val organizationId: String,
+    val customerId: String,
+    val agreementId: String? = null,
+    val kind: String,
+    val fileName: String,
+    val storagePath: String,
+    val mimeType: String = "application/pdf",
+    val uploadedAt: String = ""
+)
+
+@Serializable
+data class UserTenantLink(
+    val organizationId: String,
+    val customerId: String? = null,
+    val role: String = "CUSTOMER",
+    val updatedAt: String = ""
+)
+

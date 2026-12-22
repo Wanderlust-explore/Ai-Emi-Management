@@ -5,43 +5,43 @@ F-03,Architecture & Build,"Gradle wrapper JAR and executable build verification"
 F-04,Architecture & Build,"GitHub Actions CI/CD workflow (ci.yml)",PARTIAL,0.5,NOT_RUN,ISS-011,"304-line workflow present; never executed on GitHub"
 F-05,Architecture & Build,"Signed release APK/AAB and Play Store distribution",MISSING,0.0,NOT_RUN,ISS-011,"No keystore, signing config, or built APK/AAB artifacts"
 F-06,Auth & Multi-Tenancy,"Email/Password sign-in (Admin and Customer)",IMPLEMENTED,1.0,STATIC_ONLY,,AuthFeature.kt email/password auth flow present
-F-07,Auth & Multi-Tenancy,"Verified email check and server-side RBAC",IMPLEMENTED,1.0,PASSED_NODE,,assertVerifiedAuth and role checks in Cloud Functions
-F-08,Auth & Multi-Tenancy,"Warm-start staff membership re-hydration and revocation check",PARTIAL,0.5,NOT_RUN,ISS-002,"AuthViewModel.init skips membership re-fetch on restart"
-F-09,Auth & Multi-Tenancy,"Customer Phone OTP authentication UI (PhoneAuthProvider)",MISSING,0.0,NOT_RUN,ISS-007,"No PhoneAuthProvider flow implemented"
-F-10,Auth & Multi-Tenancy,"Single-use QR/code invite generation and hashed redemption",IMPLEMENTED,1.0,PASSED_NODE,ISS-010,"Backend sha256Hex invite lifecycle passes E2E test"
-F-11,Auth & Multi-Tenancy,"CameraX+ML Kit QR scanner and emiguard://invite deep-link",MISSING,0.0,NOT_RUN,ISS-007,"Deps/manifest declared; scanner UI and intent?.data unhandled"
-F-12,Auth & Multi-Tenancy,"Multi-retailer SaaS org creation and branch management UI",PARTIAL,0.5,NOT_RUN,ISS-009,"Backend functions exist; apps hardcode shivam-electronics"
-F-13,Auth & Multi-Tenancy,"Staff invitation, role assignment, and revocation UI",PARTIAL,0.5,NOT_RUN,ISS-009,"Backend inviteOrUpdateStaff exists; no Admin UI screen"
-F-14,Admin App,"Executive dashboard KPIs and phone/tablet navigation shell",PARTIAL,0.5,NOT_RUN,ISS-004;ISS-005,"Phone nav omits Inventory/Reports; chart fabricated; sums REVERSED"
-F-15,Admin App,"Customer directory and creation form (CustomersScreen)",IMPLEMENTED,1.0,STATIC_ONLY,,CustomersScreen.kt wired to createCustomer
-F-16,Admin App,"Customer detail view (profile, agreements, payments, consent)",MISSING,0.0,NOT_RUN,ISS-014,"onSelectCustomer = {} no-op in AdminMainActivity.kt:401"
-F-17,Admin App,"Customer KYC upload, photo capture, guarantor, and signature UI",MISSING,0.0,NOT_RUN,ISS-014,"Schema/Storage exist; zero UI capture or upload flows"
-F-18,Admin App,"Product catalog and IMEI/serial inventory registration",PARTIAL,0.5,NOT_RUN,ISS-004,"InventoryScreen implemented but unreachable on compact phones"
-F-19,Admin App,"Multi-step atomic New Sale wizard (NewSaleWizardScreen)",PARTIAL,0.5,NOT_RUN,ISS-006,"Editable preview price diverges from server price; null Next allowed"
+F-07,Auth & Multi-Tenancy,"Verified email check and server-side RBAC",IMPLEMENTED,1.0,PASSED_NODE,,assertVerifiedAuth and role checks verified in Node tests
+F-08,Auth & Multi-Tenancy,"Warm-start staff membership re-hydration and revocation check",IMPLEMENTED,1.0,PASSED_NODE,ISS-002,"validateStaffSession passes Node tests; AuthViewModel warm-start wipe wired"
+F-09,Auth & Multi-Tenancy,"Customer Phone OTP authentication UI (PhoneAuthProvider)",PARTIAL,0.5,NOT_RUN,ISS-007,"Phone OTP UI and callbacks wired; awaits live SMS/Emulator verification"
+F-10,Auth & Multi-Tenancy,"Single-use QR/code invite generation and hashed redemption",IMPLEMENTED,1.0,PASSED_NODE,ISS-010,"128-bit entropy, 24h TTL, hashed logs, and rate limiting verified in Node tests"
+F-11,Auth & Multi-Tenancy,"CameraX+ML Kit QR scanner and emiguard://invite deep-link",PARTIAL,0.5,NOT_RUN,ISS-007,"Deep link intent?.data + QrInviteParser wired; live CameraX viewfinder pending"
+F-12,Auth & Multi-Tenancy,"Multi-retailer SaaS org creation and branch management UI",IMPLEMENTED,1.0,PASSED_NODE,ISS-009,"createBranch verified; Admin Org/Branch UI & dynamic tenant discovery wired"
+F-13,Auth & Multi-Tenancy,"Staff invitation, role assignment, and revocation UI",IMPLEMENTED,1.0,PASSED_NODE,ISS-009,"inviteOrUpdateStaff verified; Admin Staff Access dialog wired"
+F-14,Admin App,"Executive dashboard KPIs and phone/tablet navigation shell",IMPLEMENTED,1.0,STATIC_ONLY,ISS-004;ISS-005,"More sheet exposes all tabs on phone; REVERSED excluded; real summaries chart"
+F-15,Admin App,"Customer directory and creation form (CustomersScreen)",IMPLEMENTED,1.0,STATIC_ONLY,,CustomersScreen.kt wired to createCustomer with mandatory consent
+F-16,Admin App,"Customer detail view (profile, agreements, payments, consent)",IMPLEMENTED,1.0,STATIC_ONLY,ISS-014,"CustomerDetailScreen wired from CustomersListScreen"
+F-17,Admin App,"Customer KYC upload, photo capture, guarantor, and signature UI",PARTIAL,0.5,PASSED_NODE,ISS-014,"Guarantor consent & KYC metadata wired; binary camera/signature upload pending"
+F-18,Admin App,"Product catalog and IMEI/serial inventory registration",IMPLEMENTED,1.0,STATIC_ONLY,ISS-004,"InventoryScreen reachable on compact phones via More sheet & Dashboard CTA"
+F-19,Admin App,"Multi-step atomic New Sale wizard (NewSaleWizardScreen)",IMPLEMENTED,1.0,STATIC_ONLY,ISS-006,"Step gating, catalog price lock map, and server-price disclosure added"
 F-20,Admin App,"Agreements directory and detail view (AgreementsScreen)",IMPLEMENTED,1.0,STATIC_ONLY,,AgreementsScreen.kt renders agreements and schedules
-F-21,Admin App,"Record verified payment (PaymentsScreen)",PARTIAL,0.5,NOT_RUN,ISS-015,"Requires raw agreementId text input; providerVerified hardcoded true"
-F-22,Admin App,"Payment reversal workflow with role gate and audit trail",PARTIAL,0.5,PASSED_NODE,ISS-001;ISS-002,"Works in unit test; broken by warm-start bug and 200-doc tx.list cap"
+F-21,Admin App,"Record verified payment (PaymentsScreen)",PARTIAL,0.5,NOT_RUN,ISS-015,"Searchable agreement picker wired; providerVerified manual for CASH/BANK"
+F-22,Admin App,"Payment reversal workflow with role gate and audit trail",IMPLEMENTED,1.0,PASSED_NODE,ISS-001;ISS-002,"Scale-safe reversal verified >200 allocations with idempotency key"
 F-23,Admin App,"UPI payment initiation, webhook, and automated reconciliation",MISSING,0.0,NOT_RUN,ISS-015,"No payment gateway or webhook integration"
-F-24,Admin App,"Reports and analytics screen (ReportsScreen)",PARTIAL,0.5,NOT_RUN,ISS-004,"Screen exists; unreachable on phone; no export action"
+F-24,Admin App,"Reports and analytics screen (ReportsScreen)",IMPLEMENTED,1.0,STATIC_ONLY,ISS-004,"Reachable on compact phones via More sheet; uses real dailyCollectionSummaries"
 F-25,Admin App,"Admin device compatibility dashboard",IMPLEMENTED,1.0,STATIC_ONLY,,CompatibilityDashboardScreen.kt wired to engine and registry
-F-26,Customer App,"Customer dashboard, balance summary, and next due date",IMPLEMENTED,1.0,STATIC_ONLY,,CustomerMainActivity.kt with tablet NavigationRail
-F-27,Customer App,"Customer agreement list and installment schedule viewer",IMPLEMENTED,1.0,STATIC_ONLY,,Reuses AgreementsScreen.kt read-only view
-F-28,Customer App,"Customer payment history and receipt PDF viewer",PARTIAL,0.5,NOT_RUN,ISS-016,"Payment history shown; no PDF viewer/download action"
-F-29,Customer App,"Customer offline Room cache read-through",PARTIAL,0.5,NOT_RUN,ISS-012,"Write-only upsertAgreements; never reads cached rows; exportSchema=false"
-F-30,Customer App,"Customer dispute submission and support request workflow",IMPLEMENTED,1.0,STATIC_ONLY,ISS-018,"SupportScreen wired to createOrResolveDispute and tickets"
-F-31,Customer App,"Multilingual localization (EN, HI, GU)",PARTIAL,0.5,NOT_RUN,ISS-013,"XML strings exist; runtime AppCompatDelegate locale not applied"
+F-26,Customer App,"Customer dashboard, balance summary, and next due date",IMPLEMENTED,1.0,STATIC_ONLY,,CustomerMainActivity.kt with tablet NavigationRail & dynamic org label
+F-27,Customer App,"Customer agreement list and installment schedule viewer",IMPLEMENTED,1.0,STATIC_ONLY,,Customer agreements & installments wired
+F-28,Customer App,"Customer payment history and receipt PDF viewer",IMPLEMENTED,1.0,STATIC_ONLY,ISS-016,"PaymentsHistoryScreen includes Receipt PDF generation action"
+F-29,Customer App,"Customer offline Room cache read-through",IMPLEMENTED,1.0,STATIC_ONLY,ISS-012,"exportSchema=true; agreement & installment read-through fallback wired"
+F-30,Customer App,"Customer dispute submission and support request workflow",IMPLEMENTED,1.0,PASSED_NODE,ISS-018,"Strict dispute lifecycle verified in Node tests; Admin resolve UI wired"
+F-31,Customer App,"Multilingual localization (EN, HI, GU)",IMPLEMENTED,1.0,STATIC_ONLY,ISS-013,"Runtime LocaleManager (API 33+) and Configuration fallback (API 26-32)"
 F-32,Customer App,"Theme switcher (SYSTEM, LIGHT, DARK)",IMPLEMENTED,1.0,STATIC_ONLY,,EmiGuardTheme.kt and preferences wired
-F-33,Customer App,"Notification preferences persistence",MISSING,0.0,NOT_RUN,ISS-008,"onToggleUpcoming = {} no-op in CustomerMainActivity.kt:408"
-F-34,Customer App,"FCM push notifications and token registration",MISSING,0.0,NOT_RUN,ISS-008,"EmiGuardMessagingService methods are empty stubs"
-F-35,Firebase Backend,"15 Gen 2 Cloud Functions (asia-south1 callable API)",IMPLEMENTED,1.0,PASSED_NODE,ISS-003,"All 15 exported in functions/src/index.ts"
+F-33,Customer App,"Notification preferences persistence",IMPLEMENTED,1.0,PASSED_NODE,ISS-008,"Backend saveNotificationPreferences verified; Customer toggles persisted"
+F-34,Customer App,"FCM push notifications and token registration",IMPLEMENTED,1.0,PASSED_NODE,ISS-008,"Channels, VISIBILITY_PRIVATE handler, pending token & SHA-256 backend hash"
+F-35,Firebase Backend,"20 Gen 2 Cloud Functions (asia-south1 callable API)",IMPLEMENTED,1.0,PASSED_NODE,ISS-003,"All 20 exported with CALLABLE_SECURITY_OPTIONS in functions/src/index.ts"
 F-36,Firebase Backend,"Atomic sale creation with IMEI/serial uniqueness locks",IMPLEMENTED,1.0,PASSED_NODE,,Verified in 12-step E2E acceptance test
 F-37,Firebase Backend,"Deterministic payment allocation and idempotency enforcement",IMPLEMENTED,1.0,PASSED_NODE,,Verified in 12-step E2E acceptance test
 F-38,Firebase Backend,"Daily collection summary rollups (daily_collection_summaries)",IMPLEMENTED,1.0,PASSED_NODE,,Server-maintained rollup verified in backend
-F-39,Firebase Backend,"Firestore security rules (multi-tenant RBAC and immutability)",IMPLEMENTED,1.0,NOT_RUN,,418-line rules written; 11 emulator tests unexecuted (no JDK)
+F-39,Firebase Backend,"Firestore security rules (multi-tenant RBAC and immutability)",IMPLEMENTED,1.0,NOT_RUN,,Added invitation_rate_limits deny-all; 15 emulator tests written (no JDK)
 F-40,Firebase Backend,"Storage security rules (org-scoped KYC/documents/receipts)",IMPLEMENTED,1.0,STATIC_ONLY,,71-line rules written; KYC privacy protected
-F-41,Firebase Backend,"Firestore composite indexes (firestore.indexes.json)",PARTIAL,0.5,STATIC_ONLY,ISS-017,"Missing indexes for payment_allocations, audit_logs, receipts, support"
-F-42,Firebase Backend,"Server-side PDF receipt and agreement generator",PARTIAL,0.5,PASSED_NODE,ISS-016,"Clips at 44 lines (single page); receipt path naming mismatch"
-F-43,Firebase Backend,"Server-side App Check enforcement (enforceAppCheck: true)",MISSING,0.0,NOT_RUN,ISS-003,"Missing on all 15 Gen 2 onCall exports"
+F-41,Firebase Backend,"Firestore composite indexes (firestore.indexes.json)",IMPLEMENTED,1.0,STATIC_ONLY,ISS-017,"Expanded from 13 to 29 composite indexes"
+F-42,Firebase Backend,"Server-side PDF receipt and agreement generator",IMPLEMENTED,1.0,PASSED_NODE,ISS-016,"Multi-page PDF 1.4 verified on 60-month schedule; unified storage path"
+F-43,Firebase Backend,"Server-side App Check enforcement (enforceAppCheck: true)",IMPLEMENTED,1.0,PASSED_NODE,ISS-003,"shouldEnforceAppCheck verified APP_CHECK_POLICY_OK across all 20 callables"
 F-44,Firebase Backend,"Real Firebase project provisioning and live deployment",BLOCKED_EXTERNAL,0.0,NOT_RUN,ISS-020,".firebaserc and google-services.example.json are placeholders"
 F-45,Financial Engine,"Integer-paise arithmetic (BigInt / BigInteger)",IMPLEMENTED,1.0,PASSED_NODE,,Zero floating-point currency storage across Kotlin and TS
 F-46,Financial Engine,"Flat-rate EMI calculation with rupee rounding",IMPLEMENTED,1.0,PASSED_NODE,,Shared fixtures verified exact paise parity
@@ -57,5 +57,5 @@ F-55,Compatibility & Security,"Company-owned managed-device test provider separa
 F-56,Compatibility & Security,"Authorized DeviceLockManager / DLC partner (Globetek/Trustonic)",BLOCKED_EXTERNAL,0.0,NOT_RUN,ISS-021,"Requires official Google/OEM commercial partner approval"
 F-57,Compatibility & Security,"Verified-state device restoration check",IMPLEMENTED,1.0,PASSED_NODE,,Never fakes unlock success without device confirmation
 F-58,Compatibility & Security,"Physical-device OEM compatibility verification (14 OEMs)",BLOCKED_EXTERNAL,0.0,NOT_RUN,ISS-022,"0 of 14 manufacturers tested on physical hardware"
-F-59,Compatibility & Security,"Automated backend test suite execution (14 Node tests)",IMPLEMENTED,1.0,PASSED_NODE,,14/14 passing in 495.99 ms on 2026-12-22
-F-60,Compatibility & Security,"Kotlin JUnit, Compose UI, and Firestore rules test execution",BLOCKED_EXTERNAL,0.0,NOT_RUN,ISS-011,"23 tests written; blocked by missing JDK/SDK/Emulator"
+F-59,Compatibility & Security,"Automated backend test suite execution (21 Node tests)",IMPLEMENTED,1.0,PASSED_NODE,,21/21 passing in 538 ms on 2026-12-22 + App Check policy check
+F-60,Compatibility & Security,"Kotlin JUnit, Compose UI, and Firestore rules test execution",BLOCKED_EXTERNAL,0.0,NOT_RUN,ISS-011,"27 tests written (12 Kotlin + 15 rules); blocked by missing JDK/SDK/Emulator"

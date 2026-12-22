@@ -1,6 +1,11 @@
 package `in`.emiguard.customer
 
+import android.app.LocaleManager
+import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.os.LocaleList
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -14,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Home
@@ -52,11 +59,15 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.FirebaseException
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthProvider
 import dagger.hilt.android.AndroidEntryPoint
 import dagger.hilt.android.lifecycle.HiltViewModel
 import `in`.emiguard.core.common.AppResult
 import `in`.emiguard.core.common.InrFormatter
 import `in`.emiguard.core.database.CachedAgreementEntity
+import `in`.emiguard.core.database.CachedInstallmentEntity
 import `in`.emiguard.core.database.OfflineCacheDao
 import `in`.emiguard.core.database.UserPreferencesRepository
 import `in`.emiguard.core.designsystem.components.AgreementStatusChip
@@ -67,15 +78,20 @@ import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
 import `in`.emiguard.core.designsystem.theme.EmiGuardTheme
 import `in`.emiguard.core.firebase.EmiGuardFirebaseGateway
 import `in`.emiguard.core.model.Agreement
+import `in`.emiguard.core.model.AgreementStatus
 import `in`.emiguard.core.model.AppLanguage
 import `in`.emiguard.core.model.DocumentKind
 import `in`.emiguard.core.model.Installment
+import `in`.emiguard.core.model.InstallmentStatus
+import `in`.emiguard.core.model.InterestMethod
 import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.ThemeMode
+import `in`.emiguard.core.model.UserTenantLink
 import `in`.emiguard.core.network.NetworkMonitor
 import `in`.emiguard.core.security.DeviceRestrictionPolicy
 import `in`.emiguard.feature.auth.AuthViewModel
 import `in`.emiguard.feature.auth.SignInScreen
+import `in`.emiguard.feature.notifications.NotificationChannels
 import `in`.emiguard.feature.notifications.NotificationPreferencesCard
 import `in`.emiguard.feature.payments.PaymentsHistoryScreen
 import `in`.emiguard.feature.support.SupportAndDisputeScreen
@@ -85,6 +101,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.util.Locale
 import javax.inject.Inject
 
 enum class CustomerTab(val icon: ImageVector) {
@@ -97,9 +114,11 @@ enum class CustomerTab(val icon: ImageVector) {
 
 data class CustomerUiState(
     val orgId: String = "shivam-electronics",
+    val linkedTenants: List<UserTenantLink> = emptyList(),
     val agreements: List<Agreement> = emptyList(),
     val installments: List<Installment> = emptyList(),
     val payments: List<PaymentRecord> = emptyList(),
+    val showingOfflineCache: Boolean = false,
     val message: String? = null
 )
 
@@ -113,46 +132,139 @@ class CustomerMainViewModel @Inject constructor(
     private val _state = MutableStateFlow(CustomerUiState())
     val state: StateFlow<CustomerUiState> = _state.asStateFlow()
 
-    fun loadForUser(uid: String, orgId: String) {
+    fun loadForUser(uid: String, preferredOrgId: String) {
         viewModelScope.launch {
-            val agrs = (gateway.listAgreements(orgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
-            val primary = agrs.firstOrNull()
-            val insts = if (primary != null) {
-                (gateway.listInstallments(orgId, primary.agreementId) as? AppResult.Success)?.data ?: emptyList()
-            } else emptyList()
-            val pays = (gateway.listPayments(orgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
-
-            val nowIso = Instant.now().toString()
-            if (agrs.isNotEmpty()) {
-                offlineCacheDao.upsertAgreements(
-                    agrs.map {
-                        CachedAgreementEntity(
-                            agreementId = it.agreementId,
-                            ownerUid = uid,
-                            organizationId = orgId,
-                            agreementNumber = it.agreementNumber,
-                            customerName = it.customerName,
-                            productLabel = it.productLabel,
-                            status = it.status.name,
-                            totalRepaymentPaise = it.totalRepaymentPaise,
-                            totalPaidPaise = it.totalPaidPaise,
-                            outstandingPaise = it.outstandingPaise,
-                            regularInstallmentPaise = it.regularInstallmentPaise,
-                            nextDueDate = it.nextDueDate,
-                            syncedAtIso = nowIso
-                        )
-                    }
-                )
-                prefs.updateLastSync(nowIso.take(16).replace('T', ' '))
+            val tenantLinks = (gateway.listUserTenantLinks(uid) as? AppResult.Success)?.data ?: emptyList()
+            val resolvedOrgId = when {
+                tenantLinks.any { it.organizationId == preferredOrgId } -> preferredOrgId
+                tenantLinks.isNotEmpty() -> tenantLinks.first().organizationId
+                else -> preferredOrgId
             }
 
-            _state.update { it.copy(orgId = orgId, agreements = agrs, installments = insts, payments = pays) }
+            val agrResult = gateway.listAgreements(resolvedOrgId, onlyForUserUid = uid)
+            if (agrResult is AppResult.Success) {
+                val agrs = agrResult.data
+                val primary = agrs.firstOrNull()
+                val insts = if (primary != null) {
+                    (gateway.listInstallments(resolvedOrgId, primary.agreementId) as? AppResult.Success)?.data ?: emptyList()
+                } else emptyList()
+                val pays = (gateway.listPayments(resolvedOrgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
+
+                val nowIso = Instant.now().toString()
+                if (agrs.isNotEmpty()) {
+                    offlineCacheDao.upsertAgreements(
+                        agrs.map {
+                            CachedAgreementEntity(
+                                agreementId = it.agreementId,
+                                ownerUid = uid,
+                                organizationId = resolvedOrgId,
+                                agreementNumber = it.agreementNumber,
+                                customerName = it.customerName,
+                                productLabel = it.productLabel,
+                                status = it.status.name,
+                                totalRepaymentPaise = it.totalRepaymentPaise,
+                                totalPaidPaise = it.totalPaidPaise,
+                                outstandingPaise = it.outstandingPaise,
+                                regularInstallmentPaise = it.regularInstallmentPaise,
+                                nextDueDate = it.nextDueDate,
+                                syncedAtIso = nowIso
+                            )
+                        }
+                    )
+                    if (insts.isNotEmpty()) {
+                        offlineCacheDao.upsertInstallments(
+                            insts.map {
+                                CachedInstallmentEntity(
+                                    installmentId = it.installmentId,
+                                    agreementId = it.agreementId,
+                                    installmentNumber = it.installmentNumber,
+                                    dueDate = it.dueDate,
+                                    amountDuePaise = it.amountDuePaise,
+                                    amountPaidPaise = it.amountPaidPaise,
+                                    status = it.status.name
+                                )
+                            }
+                        )
+                    }
+                    prefs.updateLastSync(nowIso.take(16).replace('T', ' '))
+                    prefs.setActiveTenant(resolvedOrgId, "$resolvedOrgId-main")
+                }
+
+                _state.update {
+                    it.copy(
+                        orgId = resolvedOrgId,
+                        linkedTenants = tenantLinks,
+                        agreements = agrs,
+                        installments = insts,
+                        payments = pays,
+                        showingOfflineCache = false
+                    )
+                }
+            } else {
+                // Offline read-through fallback from bounded Room cache
+                val cachedAgrs = offlineCacheDao.getAgreementsForUserOnce(uid)
+                val mappedAgrs = cachedAgrs.map { c ->
+                    Agreement(
+                        agreementId = c.agreementId,
+                        agreementNumber = c.agreementNumber,
+                        organizationId = c.organizationId,
+                        branchId = "",
+                        customerId = "",
+                        customerName = c.customerName,
+                        linkedUserId = c.ownerUid,
+                        productId = "",
+                        productLabel = c.productLabel,
+                        deviceId = "",
+                        status = runCatching { AgreementStatus.valueOf(c.status) }.getOrDefault(AgreementStatus.ACTIVE),
+                        method = InterestMethod.FLAT_RATE,
+                        annualRateBps = 0,
+                        tenureMonths = 1,
+                        productPricePaise = c.totalRepaymentPaise,
+                        downPaymentPaise = 0L,
+                        principalPaise = c.totalRepaymentPaise,
+                        interestPaise = 0L,
+                        processingFeePaise = 0L,
+                        totalRepaymentPaise = c.totalRepaymentPaise,
+                        totalPaidPaise = c.totalPaidPaise,
+                        outstandingPaise = c.outstandingPaise,
+                        regularInstallmentPaise = c.regularInstallmentPaise,
+                        finalInstallmentPaise = c.regularInstallmentPaise,
+                        nextDueDate = c.nextDueDate
+                    )
+                }
+                val primaryCached = mappedAgrs.firstOrNull()
+                val cachedInsts = if (primaryCached != null) {
+                    offlineCacheDao.getInstallmentsOnce(primaryCached.agreementId).map { ci ->
+                        Installment(
+                            installmentId = ci.installmentId,
+                            organizationId = primaryCached.organizationId,
+                            agreementId = ci.agreementId,
+                            installmentNumber = ci.installmentNumber,
+                            dueDate = ci.dueDate,
+                            amountDuePaise = ci.amountDuePaise,
+                            principalComponentPaise = 0L,
+                            interestComponentPaise = 0L,
+                            amountPaidPaise = ci.amountPaidPaise,
+                            status = runCatching { InstallmentStatus.valueOf(ci.status) }.getOrDefault(InstallmentStatus.PENDING)
+                        )
+                    }
+                } else emptyList()
+
+                _state.update {
+                    it.copy(
+                        orgId = primaryCached?.organizationId ?: resolvedOrgId,
+                        agreements = mappedAgrs,
+                        installments = cachedInsts,
+                        showingOfflineCache = mappedAgrs.isNotEmpty()
+                    )
+                }
+            }
         }
     }
 
-    fun requestDocument(agreementId: String, kind: DocumentKind) {
+    fun requestDocument(agreementId: String, kind: DocumentKind, paymentId: String? = null) {
         viewModelScope.launch {
-            val res = gateway.callGenerateDocument(_state.value.orgId, agreementId, kind)
+            val res = gateway.callGenerateDocument(_state.value.orgId, agreementId, kind, paymentId = paymentId)
             _state.update {
                 it.copy(message = if (res is AppResult.Success) "Document ready in secure storage." else (res as AppResult.Error).message)
             }
@@ -179,17 +291,64 @@ class CustomerMainViewModel @Inject constructor(
         }
     }
 
+    fun saveNotificationPreferences(
+        context: Context,
+        upcomingEnabled: Boolean,
+        lockScreenSafe: Boolean
+    ) {
+        viewModelScope.launch {
+            prefs.setUpcomingRemindersEnabled(upcomingEnabled)
+            prefs.setLockScreenSafeNotifications(lockScreenSafe)
+            val fcmPrefs = context.getSharedPreferences("emiguard_fcm_pending", Context.MODE_PRIVATE)
+            val pendingToken = fcmPrefs.getString("pending_token", null)
+            val res = gateway.callSaveNotificationPreferences(
+                orgId = _state.value.orgId,
+                upcomingReminders = upcomingEnabled,
+                lockScreenSafeMode = lockScreenSafe,
+                fcmToken = pendingToken
+            )
+            if (res is AppResult.Success && pendingToken != null) {
+                fcmPrefs.edit().remove("pending_token").apply()
+            }
+        }
+    }
+
     fun clearMessage() { _state.update { it.copy(message = null) } }
     fun setTheme(mode: ThemeMode) { viewModelScope.launch { prefs.setThemeMode(mode) } }
     fun setLanguage(lang: AppLanguage) { viewModelScope.launch { prefs.setLanguage(lang) } }
-    fun setLockScreenSafe(enabled: Boolean) { viewModelScope.launch { prefs.setLockScreenSafeNotifications(enabled) } }
 }
 
 @AndroidEntryPoint
 class CustomerMainActivity : ComponentActivity() {
+    private var latestDeepLinkUri = mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        latestDeepLinkUri.value = intent.dataString
+    }
+
+    private fun applyAppLanguage(lang: AppLanguage) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getSystemService(LocaleManager::class.java)?.applicationLocales =
+                LocaleList.forLanguageTags(lang.code)
+        } else {
+            val locale = Locale.forLanguageTag(lang.code)
+            Locale.setDefault(locale)
+            val config = resources.configuration
+            config.setLocales(LocaleList(locale))
+            @Suppress("DEPRECATION")
+            resources.updateConfiguration(config, resources.displayMetrics)
+            recreate()
+        }
+    }
+
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NotificationChannels.ensureCreated(this)
+        latestDeepLinkUri.value = intent?.dataString
+
         setContent {
             val authVm: AuthViewModel = hiltViewModel()
             val vm: CustomerMainViewModel = hiltViewModel()
@@ -198,10 +357,19 @@ class CustomerMainActivity : ComponentActivity() {
             val themeMode by vm.prefs.themeMode.collectAsState(initial = ThemeMode.SYSTEM)
             val appLang by vm.prefs.appLanguage.collectAsState(initial = AppLanguage.ENGLISH)
             val lockSafe by vm.prefs.lockScreenSafeNotifications.collectAsState(initial = true)
+            val upcomingEnabled by vm.prefs.upcomingRemindersEnabled.collectAsState(initial = true)
             val isOnline by vm.networkMonitor.observeIsOnline().collectAsState(initial = true)
             val lastSync by vm.prefs.lastSyncIso.collectAsState(initial = "Never")
             val snackbarHostState = remember { SnackbarHostState() }
             val isExpanded = calculateWindowSizeClass(this).widthSizeClass != WindowWidthSizeClass.Compact
+            val deepLink by latestDeepLinkUri
+
+            LaunchedEffect(deepLink) {
+                if (!deepLink.isNullOrBlank()) {
+                    authVm.handleDeepLinkUri(deepLink)
+                    latestDeepLinkUri.value = null
+                }
+            }
 
             LaunchedEffect(uiState.message) {
                 uiState.message?.let {
@@ -210,8 +378,30 @@ class CustomerMainActivity : ComponentActivity() {
                 }
             }
 
+            val sendPhoneOtp: (String) -> Unit = { phone ->
+                authVm.setOtpSending()
+                val options = authVm.createPhoneAuthOptions(
+                    phoneNumberE164 = phone,
+                    activity = this,
+                    callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+                        override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+                            authVm.signInWithPhoneCredential(credential, requireStaffRole = false)
+                        }
+
+                        override fun onVerificationFailed(e: FirebaseException) {
+                            authVm.onOtpError(e.message ?: "Phone verification failed.")
+                        }
+
+                        override fun onCodeSent(verificationId: String, token: PhoneAuthProvider.ForceResendingToken) {
+                            authVm.onOtpCodeSent(verificationId)
+                        }
+                    }
+                )
+                PhoneAuthProvider.verifyPhoneNumber(options)
+            }
+
             EmiGuardTheme(themeMode = themeMode) {
-                if (!authState.isSignedIn) {
+                if (!authState.isSignedIn || !authState.pendingInviteCode.isNullOrBlank()) {
                     SignInScreen(
                         appTitle = "EMIGuard",
                         subtitle = "Shivam Electronics • Customer EMI Account",
@@ -219,11 +409,16 @@ class CustomerMainActivity : ComponentActivity() {
                         showCustomerOnboarding = true,
                         onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = false) },
                         onForgotPassword = authVm::sendPasswordReset,
-                        onRedeemInvite = authVm::redeemCustomerInvite
+                        onRedeemInvite = authVm::redeemCustomerInvite,
+                        onSendPhoneOtp = sendPhoneOtp,
+                        onVerifyPhoneOtp = { code -> authVm.verifyOtpCode(code, requireStaffRole = false) }
                     )
                 } else {
                     LaunchedEffect(authState.userUid, authState.activeOrgId) {
-                        authState.userUid?.let { vm.loadForUser(it, authState.activeOrgId) }
+                        authState.userUid?.let { uid ->
+                            authVm.verifyCurrentSession(requireStaffRole = false, orgId = authState.activeOrgId)
+                            vm.loadForUser(uid, authState.activeOrgId)
+                        }
                     }
                     var activeTab by remember { mutableStateOf(CustomerTab.HOME) }
                     val tabLabel: @Composable (CustomerTab) -> String = { tab ->
@@ -237,10 +432,14 @@ class CustomerMainActivity : ComponentActivity() {
                     }
                     val tabContent: @Composable () -> Unit = {
                         Column(modifier = Modifier.fillMaxSize()) {
-                            OfflineStatusBanner(isOnline = isOnline, lastSyncLabel = lastSync)
+                            OfflineStatusBanner(
+                                isOnline = isOnline && !uiState.showingOfflineCache,
+                                lastSyncLabel = lastSync
+                            )
                             Box(modifier = Modifier.weight(1f)) {
                                 when (activeTab) {
                                     CustomerTab.HOME -> CustomerHomeContent(
+                                        orgId = uiState.orgId,
                                         agreements = uiState.agreements,
                                         onRequestStatement = { agrId -> vm.requestDocument(agrId, DocumentKind.ACCOUNT_STATEMENT) }
                                     )
@@ -248,21 +447,38 @@ class CustomerMainActivity : ComponentActivity() {
                                     CustomerTab.PAYMENTS -> PaymentsHistoryScreen(
                                         payments = uiState.payments,
                                         isAdmin = false,
-                                        canReverse = false
+                                        canReverse = false,
+                                        onDownloadReceipt = { pay ->
+                                            vm.requestDocument(pay.agreementId, DocumentKind.PAYMENT_RECEIPT, pay.paymentId)
+                                        }
                                     )
                                     CustomerTab.SUPPORT -> SupportAndDisputeScreen(
-                                        shopName = "Shivam Electronics",
+                                        shopName = uiState.orgId.replace('-', ' ').replaceFirstChar { it.uppercase() },
                                         supportPhone = "Contact store support",
                                         supportEmail = "support@shivamelectronics.in",
                                         onSubmitDispute = vm::submitDispute
                                     )
                                     CustomerTab.PROFILE -> CustomerProfileContent(
+                                        linkedTenants = uiState.linkedTenants,
+                                        activeOrgId = uiState.orgId,
                                         themeMode = themeMode,
                                         language = appLang,
                                         lockScreenSafe = lockSafe,
+                                        upcomingEnabled = upcomingEnabled,
+                                        onSwitchTenant = { newOrg ->
+                                            authVm.switchOrganization(newOrg, requireStaffRole = false)
+                                        },
                                         onThemeChange = vm::setTheme,
-                                        onLanguageChange = vm::setLanguage,
-                                        onToggleLockSafe = vm::setLockScreenSafe,
+                                        onLanguageChange = { lang ->
+                                            vm.setLanguage(lang)
+                                            applyAppLanguage(lang)
+                                        },
+                                        onToggleLockSafe = { enabled ->
+                                            vm.saveNotificationPreferences(this@CustomerMainActivity, upcomingEnabled, enabled)
+                                        },
+                                        onToggleUpcoming = { enabled ->
+                                            vm.saveNotificationPreferences(this@CustomerMainActivity, enabled, lockSafe)
+                                        },
                                         onSignOut = authVm::signOut
                                     )
                                 }
@@ -314,6 +530,7 @@ class CustomerMainActivity : ComponentActivity() {
 
 @Composable
 private fun CustomerHomeContent(
+    orgId: String,
     agreements: List<Agreement>,
     onRequestStatement: (String) -> Unit
 ) {
@@ -321,7 +538,7 @@ private fun CustomerHomeContent(
     if (primary == null) {
         EmptyStateView(
             title = "No linked EMI agreement",
-            description = "Use your Shivam Electronics invitation code or QR to securely view your live agreement."
+            description = "Use your shop invitation code or QR to securely view your live agreement."
         )
         return
     }
@@ -330,7 +547,7 @@ private fun CustomerHomeContent(
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Md)
     ) {
         item {
-            Text("Shivam Electronics", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Text(orgId.replace('-', ' ').replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             Text(primary.customerName, style = MaterialTheme.typography.headlineMedium)
             Text("${primary.productLabel} • ${primary.agreementNumber}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -409,19 +626,43 @@ private fun CustomerInstallmentsContent(installments: List<Installment>) {
 
 @Composable
 private fun CustomerProfileContent(
+    linkedTenants: List<UserTenantLink>,
+    activeOrgId: String,
     themeMode: ThemeMode,
     language: AppLanguage,
     lockScreenSafe: Boolean,
+    upcomingEnabled: Boolean,
+    onSwitchTenant: (String) -> Unit,
     onThemeChange: (ThemeMode) -> Unit,
     onLanguageChange: (AppLanguage) -> Unit,
     onToggleLockSafe: (Boolean) -> Unit,
+    onToggleUpcoming: (Boolean) -> Unit,
     onSignOut: () -> Unit
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().padding(EmiGuardSpacing.Lg),
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Md)
     ) {
         Text("Profile & Preferences", style = MaterialTheme.typography.headlineMedium)
+        if (linkedTenants.size > 1) {
+            Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Linked Shops", style = MaterialTheme.typography.titleMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        linkedTenants.forEach { t ->
+                            FilterChip(
+                                selected = activeOrgId == t.organizationId,
+                                onClick = { onSwitchTenant(t.organizationId) },
+                                label = { Text(t.organizationId) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
         Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Language", style = MaterialTheme.typography.titleMedium)
@@ -441,9 +682,9 @@ private fun CustomerProfileContent(
         }
         NotificationPreferencesCard(
             lockScreenSafe = lockScreenSafe,
-            upcomingEnabled = true,
+            upcomingEnabled = upcomingEnabled,
             onToggleLockScreenSafe = onToggleLockSafe,
-            onToggleUpcoming = {}
+            onToggleUpcoming = onToggleUpcoming
         )
         OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.sign_out_wipe))

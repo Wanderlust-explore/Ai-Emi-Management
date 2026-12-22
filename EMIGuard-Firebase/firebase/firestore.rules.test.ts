@@ -238,4 +238,64 @@ describe('EMIGuard Firestore & Storage Security Rules', () => {
       })
     );
   });
+
+  it('denies client reads and writes to customer_invitations and invitation_rate_limits', async () => {
+    const ownerADb = testEnv.authenticatedContext('owner-a', { email_verified: true }).firestore();
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+
+    await assertFails(getDoc(doc(ownerADb, `organizations/${ORG_A}/customer_invitations/hash-1`)));
+    await assertFails(setDoc(doc(ownerADb, `organizations/${ORG_A}/customer_invitations/hash-1`), { status: 'ACTIVE' }));
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/invitation_rate_limits/bucket-1`)));
+    await assertFails(setDoc(doc(cust1Db, `organizations/${ORG_A}/invitation_rate_limits/bucket-1`), { failedAttempts: 0 }));
+  });
+
+  it('blocks direct client writes to disputes and customer_consents even by customer or owner', async () => {
+    const ownerADb = testEnv.authenticatedContext('owner-a', { email_verified: true }).firestore();
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+
+    await assertFails(
+      setDoc(doc(ownerADb, `organizations/${ORG_A}/disputes/disp-hack`), {
+        status: 'RESOLVED',
+        agreementId: 'agr-1',
+      })
+    );
+    await assertFails(
+      setDoc(doc(cust1Db, `organizations/${ORG_A}/customer_consents/consent-fake`), {
+        accepted: true,
+        linkedUserId: 'user-cust-1',
+      })
+    );
+  });
+
+  it('enforces customer-scoped reads on payment_reversals and receipts', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, `organizations/${ORG_A}/receipts/rcpt-1`), {
+        receiptId: 'rcpt-1',
+        organizationId: ORG_A,
+        linkedUserId: 'user-cust-1',
+        amountPaise: 10000,
+      });
+      await setDoc(doc(db, `organizations/${ORG_A}/payment_reversals/rev-1`), {
+        reversalId: 'rev-1',
+        organizationId: ORG_A,
+        linkedUserId: 'user-cust-1',
+        amountPaise: 10000,
+      });
+    });
+
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+    const cust2Db = testEnv.authenticatedContext('user-cust-2', { phone_number: '+919811112222' }).firestore();
+
+    await assertSucceeds(getDoc(doc(cust1Db, `organizations/${ORG_A}/receipts/rcpt-1`)));
+    await assertFails(getDoc(doc(cust2Db, `organizations/${ORG_A}/receipts/rcpt-1`)));
+    await assertSucceeds(getDoc(doc(cust1Db, `organizations/${ORG_A}/payment_reversals/rev-1`)));
+    await assertFails(getDoc(doc(cust2Db, `organizations/${ORG_A}/payment_reversals/rev-1`)));
+  });
+
+  it('blocks unverified email users from active staff access', async () => {
+    const unverifiedOwnerDb = testEnv.authenticatedContext('owner-a', { email_verified: false }).firestore();
+    await assertFails(getDoc(doc(unverifiedOwnerDb, `organizations/${ORG_A}/customers/cust-1`)));
+    await assertFails(getDoc(doc(unverifiedOwnerDb, `organizations/${ORG_A}/agreements/agr-1`)));
+  });
 });

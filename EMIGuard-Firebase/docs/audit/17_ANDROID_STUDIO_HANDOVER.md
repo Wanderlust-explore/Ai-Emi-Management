@@ -1,4 +1,4 @@
-# 17 — Android Studio Handover Guide
+# 17 — Android Studio Handover Guide (Phase 2 Updated)
 
 ## 1. Prerequisites
 - **Android Studio**: Ladybug (2024.2+) or newer
@@ -16,11 +16,12 @@
    ```
 3. Copy `google-services.example.json` to `google-services.json` for each flavor you intend to build (`dev`, `staging`, `prod`) in both `app-admin/src/<flavor>/` and `app-customer/src/<flavor>/`, populated with real Firebase dev project credentials.
 4. Sync Gradle in Android Studio and verify all 20 modules resolve cleanly.
-5. Run backend verification:
+5. Run backend TypeScript check & regression tests (already verified passing here):
    ```bash
+   npm --prefix functions run lint
    npm --prefix functions test
    ```
-6. Run Firestore Emulator security rules tests (requires JDK 17+):
+6. Run Firestore Emulator security rules tests (15 tests written; requires JDK 17+):
    ```bash
    cd firebase && npm install && cd ..
    firebase emulators:exec --only firestore "npm --prefix firebase test"
@@ -34,12 +35,10 @@
    ./gradlew connectedDevDebugAndroidTest
    ```
 
-## 3. Critical Files to Fix First
-- `functions/src/services.ts` (lines 1114–1115) & `functions/src/index.ts` (line 32, lines 69–75) — `ISS-001`, `ISS-003`
-- `feature-auth/src/main/kotlin/in/emiguard/feature/auth/AuthFeature.kt` (lines 75–80) — `ISS-002`
-- `app-admin/src/main/kotlin/in/emiguard/admin/AdminMainActivity.kt` (lines 138–139, 447, 537–540) — `ISS-004`, `ISS-005`
-- `feature-sales/src/main/kotlin/in/emiguard/feature/sales/NewSaleWizardScreen.kt` (lines 66, 158) — `ISS-006`
-- `core-security/src/main/kotlin/in/emiguard/core/security/FinancingProviderAndSecurity.kt` — **KEEP `REAL_RESTRICTIONS_ENABLED = false`**
+## 3. Phase 2 Stabilization Already Completed
+All P0–P2 internally actionable backend fixes (`ISS-001`, `ISS-003`, `ISS-010`, `ISS-016`, `ISS-017`, `ISS-018`) are implemented and verified in Node.js (**21/21 tests passing**). Android source updates for `ISS-002`, `ISS-004`, `ISS-005`, `ISS-006`, `ISS-007` (partial), `ISS-008`, `ISS-009`, `ISS-012`, `ISS-013`, `ISS-014` (partial), and `ISS-015` (partial) are complete and ready for first Gradle compilation inside Android Studio.
 
-## 4. Safety Reminder
-Never commit real `google-services.json`, service account JSON keys, or release signing keystores to version control.
+## 4. Safety & Source-Control Reminders
+- Keep **`REAL_RESTRICTIONS_ENABLED = false`** and **`REAL_DEVICE_RESTRICTIONS_ENABLED = false`** until authorized Google DLC partner onboarding (`ISS-021`) and 14-OEM physical QA (`ISS-022`) are complete.
+- Never commit real `google-services.json`, `.env`, service account JSON keys, or release signing keystores.
+- A local Git repository has been initialized inside `EMIGuard-Firebase/` with no remote configured.

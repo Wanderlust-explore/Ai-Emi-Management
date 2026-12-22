@@ -4,14 +4,19 @@ import { DataStore, DocData, TxContext } from './services';
  * Isolated transactional in-memory DataStore used ONLY by automated Node tests.
  * Uses copy-on-write staging so thrown errors cleanly roll back partial mutations,
  * matching Firestore transaction atomicity semantics.
+ *
+ * Also enforces a configurable `maxListLimit` (default 200) matching the Firestore
+ * adapter cap so regression tests verify no financial path depends on unbounded tx.list scans.
  */
 export class InMemoryTransactionalStore implements DataStore {
   private readonly docs = new Map<string, DocData>();
   private counter = 0;
   private fixedIso: string;
+  private readonly maxListLimit: number;
 
-  constructor(initialIso = '2027-01-10T10:00:00.000Z') {
+  constructor(initialIso = '2027-01-10T10:00:00.000Z', maxListLimit = 200) {
     this.fixedIso = initialIso;
+    this.maxListLimit = maxListLimit;
   }
 
   setClock(iso: string): void {
@@ -48,6 +53,25 @@ export class InMemoryTransactionalStore implements DataStore {
 
   async runTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
     const staged = new Map<string, DocData | null>();
+    const outer = this;
+
+    function mergeCollection(collectionPath: string): Array<{ id: string; data: DocData }> {
+      const merged = new Map<string, DocData>();
+      for (const item of outer.listDocs(collectionPath)) {
+        merged.set(item.id, item.data);
+      }
+      const prefix = collectionPath.endsWith('/') ? collectionPath : `${collectionPath}/`;
+      for (const [key, val] of staged.entries()) {
+        if (key.startsWith(prefix)) {
+          const remainder = key.slice(prefix.length);
+          if (!remainder.includes('/')) {
+            if (val === null) merged.delete(remainder);
+            else merged.set(remainder, structuredClone(val));
+          }
+        }
+      }
+      return Array.from(merged.entries()).map(([id, data]) => ({ id, data }));
+    }
 
     const tx: TxContext = {
       async get(path: string): Promise<DocData | null> {
@@ -58,21 +82,18 @@ export class InMemoryTransactionalStore implements DataStore {
         return outer.snapshotDoc(path);
       },
       async list(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
-        const merged = new Map<string, DocData>();
-        for (const item of outer.listDocs(collectionPath)) {
-          merged.set(item.id, item.data);
-        }
-        const prefix = collectionPath.endsWith('/') ? collectionPath : `${collectionPath}/`;
-        for (const [key, val] of staged.entries()) {
-          if (key.startsWith(prefix)) {
-            const remainder = key.slice(prefix.length);
-            if (!remainder.includes('/')) {
-              if (val === null) merged.delete(remainder);
-              else merged.set(remainder, structuredClone(val));
-            }
-          }
-        }
-        return Array.from(merged.entries()).map(([id, data]) => ({ id, data }));
+        // Simulates Firestore adapter bounded list cap (default 200)
+        return mergeCollection(collectionPath).slice(0, outer.maxListLimit);
+      },
+      async queryByField(
+        collectionPath: string,
+        field: string,
+        value: string | number | boolean,
+        limitCount = 100
+      ): Promise<Array<{ id: string; data: DocData }>> {
+        return mergeCollection(collectionPath)
+          .filter((item) => item.data[field] === value)
+          .slice(0, limitCount);
       },
       set(path: string, data: DocData): void {
         staged.set(path, structuredClone(data));
@@ -89,7 +110,6 @@ export class InMemoryTransactionalStore implements DataStore {
       },
     };
 
-    const outer = this;
     const output = await fn(tx);
     // Commit staged writes only after fn succeeds
     for (const [key, val] of staged.entries()) {

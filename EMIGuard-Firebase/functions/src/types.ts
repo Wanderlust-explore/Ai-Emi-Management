@@ -118,7 +118,8 @@ export class DomainError extends Error {
       | 'invalid-argument'
       | 'not-found'
       | 'already-exists'
-      | 'failed-precondition',
+      | 'failed-precondition'
+      | 'resource-exhausted',
     message: string
   ) {
     super(message);

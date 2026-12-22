@@ -32,6 +32,8 @@ import `in`.emiguard.core.common.InrFormatter
 import `in`.emiguard.core.designsystem.components.AgreementStatusChip
 import `in`.emiguard.core.designsystem.components.EmptyStateView
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
+import `in`.emiguard.core.model.Agreement
+import `in`.emiguard.core.model.AgreementStatus
 import `in`.emiguard.core.model.PaymentMethod
 import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.PaymentStatus
@@ -43,7 +45,10 @@ fun PaymentsHistoryScreen(
     isAdmin: Boolean,
     canReverse: Boolean,
     onRecordPayment: ((agreementId: String, amountPaise: Long, method: PaymentMethod, ref: String, idempKey: String) -> Unit)? = null,
-    onReversePayment: ((paymentId: String, reason: String) -> Unit)? = null
+    onReversePayment: ((paymentId: String, reason: String) -> Unit)? = null,
+    agreements: List<Agreement> = emptyList(),
+    onReversePaymentWithKey: ((paymentId: String, reason: String, idempotencyKey: String) -> Unit)? = null,
+    onDownloadReceipt: ((PaymentRecord) -> Unit)? = null
 ) {
     var showCollectDialog by remember { mutableStateOf(false) }
     var reverseTarget by remember { mutableStateOf<PaymentRecord?>(null) }
@@ -98,10 +103,16 @@ fun PaymentsHistoryScreen(
                             if (pay.referenceNumber.isNotBlank()) {
                                 Text("Ref: ${pay.referenceNumber}", style = MaterialTheme.typography.labelSmall)
                             }
-                            if (isAdmin && canReverse && onReversePayment != null && pay.status == PaymentStatus.VERIFIED) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                OutlinedButton(onClick = { reverseTarget = pay }) {
-                                    Text("Reverse Payment")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (onDownloadReceipt != null && pay.status == PaymentStatus.VERIFIED) {
+                                    TextButton(onClick = { onDownloadReceipt(pay) }) {
+                                        Text("Receipt PDF")
+                                    }
+                                }
+                                if (isAdmin && canReverse && (onReversePaymentWithKey != null || onReversePayment != null) && pay.status == PaymentStatus.VERIFIED) {
+                                    OutlinedButton(onClick = { reverseTarget = pay }) {
+                                        Text("Reverse Payment")
+                                    }
                                 }
                             }
                         }
@@ -112,19 +123,59 @@ fun PaymentsHistoryScreen(
     }
 
     if (showCollectDialog && onRecordPayment != null) {
-        var agrId by remember { mutableStateOf("") }
-        var amountRupees by remember { mutableStateOf("100") }
+        val selectableAgreements = remember(agreements) {
+            agreements.filter { it.status != AgreementStatus.COMPLETED && it.status != AgreementStatus.CANCELLED && it.outstandingPaise > 0L }
+        }
+        var searchQuery by remember { mutableStateOf("") }
+        var agrId by remember { mutableStateOf(selectableAgreements.firstOrNull()?.agreementId ?: "") }
+        var amountRupees by remember {
+            mutableStateOf(((selectableAgreements.firstOrNull()?.regularInstallmentPaise ?: 100_00L) / 100L).coerceAtLeast(1L).toString())
+        }
         var ref by remember { mutableStateOf("") }
         var method by remember { mutableStateOf(PaymentMethod.CASH) }
         val idempKey = remember { "pay_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
+        val filteredAgreements = remember(selectableAgreements, searchQuery) {
+            if (searchQuery.isBlank()) selectableAgreements.take(5)
+            else selectableAgreements.filter {
+                it.agreementNumber.contains(searchQuery, ignoreCase = true) ||
+                    it.customerName.contains(searchQuery, ignoreCase = true) ||
+                    it.productLabel.contains(searchQuery, ignoreCase = true)
+            }.take(5)
+        }
 
         AlertDialog(
             onDismissRequest = { showCollectDialog = false },
             title = { Text("Record Verified Payment") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = agrId, onValueChange = { agrId = it }, label = { Text("Agreement ID") }, singleLine = true)
-                    OutlinedTextField(value = amountRupees, onValueChange = { amountRupees = it }, label = { Text("Amount (₹)") }, singleLine = true)
+                    if (selectableAgreements.isNotEmpty()) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            label = { Text("Search Agreement / Customer") },
+                            singleLine = true
+                        )
+                        filteredAgreements.forEach { agr ->
+                            FilterChip(
+                                selected = agrId == agr.agreementId,
+                                onClick = {
+                                    agrId = agr.agreementId
+                                    amountRupees = (agr.regularInstallmentPaise / 100L).coerceAtLeast(1L).toString()
+                                },
+                                label = {
+                                    Text("${agr.agreementNumber} • ${agr.customerName} (${InrFormatter.formatPaise(agr.outstandingPaise)})")
+                                }
+                            )
+                        }
+                    } else {
+                        OutlinedTextField(value = agrId, onValueChange = { agrId = it }, label = { Text("Agreement ID") }, singleLine = true)
+                    }
+                    OutlinedTextField(
+                        value = amountRupees,
+                        onValueChange = { amountRupees = it.filter { ch -> ch.isDigit() } },
+                        label = { Text("Amount (₹)") },
+                        singleLine = true
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(selected = method == PaymentMethod.CASH, onClick = { method = PaymentMethod.CASH }, label = { Text("Cash") })
                         FilterChip(selected = method == PaymentMethod.BANK_TRANSFER, onClick = { method = PaymentMethod.BANK_TRANSFER }, label = { Text("Bank") })
@@ -152,6 +203,7 @@ fun PaymentsHistoryScreen(
 
     reverseTarget?.let { target ->
         var reason by remember { mutableStateOf("") }
+        val revIdempKey = remember(target.paymentId) { "rev_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
         AlertDialog(
             onDismissRequest = { reverseTarget = null },
             title = { Text("Reverse Payment") },
@@ -169,7 +221,11 @@ fun PaymentsHistoryScreen(
                 Button(
                     enabled = reason.trim().length >= 5,
                     onClick = {
-                        onReversePayment?.invoke(target.paymentId, reason.trim())
+                        if (onReversePaymentWithKey != null) {
+                            onReversePaymentWithKey(target.paymentId, reason.trim(), revIdempKey)
+                        } else {
+                            onReversePayment?.invoke(target.paymentId, reason.trim())
+                        }
                         reverseTarget = null
                     }
                 ) { Text("Confirm Reversal") }
@@ -178,3 +234,4 @@ fun PaymentsHistoryScreen(
         )
     }
 }
+

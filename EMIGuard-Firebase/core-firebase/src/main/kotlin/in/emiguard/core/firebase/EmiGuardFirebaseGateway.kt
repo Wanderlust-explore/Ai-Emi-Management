@@ -4,6 +4,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.PersistentCacheSettings
+import com.google.firebase.firestore.Query
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.storage.FirebaseStorage
 import dagger.Module
@@ -14,13 +15,18 @@ import `in`.emiguard.core.common.AppResult
 import `in`.emiguard.core.model.Agreement
 import `in`.emiguard.core.model.AgreementStatus
 import `in`.emiguard.core.model.AuditLogEntry
+import `in`.emiguard.core.model.Branch
 import `in`.emiguard.core.model.CompatibilityRegistryEntry
 import `in`.emiguard.core.model.CompatibilityStatus
 import `in`.emiguard.core.model.Customer
+import `in`.emiguard.core.model.CustomerDocumentRecord
 import `in`.emiguard.core.model.CustomerInvitationResult
+import `in`.emiguard.core.model.DailyCollectionSummary
 import `in`.emiguard.core.model.DeviceItem
 import `in`.emiguard.core.model.DeviceStatus
+import `in`.emiguard.core.model.DisputeRecord
 import `in`.emiguard.core.model.DocumentKind
+import `in`.emiguard.core.model.Guarantor
 import `in`.emiguard.core.model.Installment
 import `in`.emiguard.core.model.InstallmentStatus
 import `in`.emiguard.core.model.InterestMethod
@@ -28,10 +34,12 @@ import `in`.emiguard.core.model.PaymentMethod
 import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.PaymentStatus
 import `in`.emiguard.core.model.ProviderKind
+import `in`.emiguard.core.model.ReceiptRecord
 import `in`.emiguard.core.model.StaffMembership
 import `in`.emiguard.core.model.StaffRole
 import `in`.emiguard.core.model.TargetManufacturer
 import `in`.emiguard.core.model.TestOutcome
+import `in`.emiguard.core.model.UserTenantLink
 import kotlinx.coroutines.tasks.await
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
@@ -300,6 +308,7 @@ class EmiGuardFirebaseGateway @Inject constructor(
                 .collection("organizations").document(orgId)
                 .collection("audit_logs")
                 .whereEqualTo("organizationId", orgId)
+                .orderBy("timestamp", Query.Direction.DESCENDING)
                 .limit(limitCount)
                 .get()
                 .await()
@@ -319,6 +328,216 @@ class EmiGuardFirebaseGateway @Inject constructor(
             onSuccess = { AppResult.Success(it) },
             onFailure = { AppResult.Error(it.message ?: "Failed to fetch audit logs", cause = it) }
         )
+
+    suspend fun listDailyCollectionSummaries(
+        orgId: String,
+        limitCount: Long = 14L
+    ): AppResult<List<DailyCollectionSummary>> = runCatching {
+        val snap = firestore
+            .collection("organizations").document(orgId)
+            .collection("daily_collection_summaries")
+            .whereEqualTo("organizationId", orgId)
+            .orderBy("dateKey", Query.Direction.DESCENDING)
+            .limit(limitCount)
+            .get()
+            .await()
+        snap.documents.map { d ->
+            DailyCollectionSummary(
+                dateKey = d.getString("dateKey") ?: d.id,
+                organizationId = orgId,
+                totalCollectedPaise = d.getLong("totalCollectedPaise") ?: 0L,
+                paymentCount = (d.getLong("paymentCount") ?: 0L).toInt(),
+                reversalPaise = d.getLong("reversalPaise") ?: 0L
+            )
+        }.sortedBy { it.dateKey }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch daily collection summaries", cause = it) }
+    )
+
+    suspend fun listBranches(orgId: String, limitCount: Long = 50L): AppResult<List<Branch>> = runCatching {
+        val snap = firestore
+            .collection("organizations").document(orgId)
+            .collection("branches")
+            .whereEqualTo("organizationId", orgId)
+            .limit(limitCount)
+            .get()
+            .await()
+        snap.documents.map { d ->
+            Branch(
+                branchId = d.getString("branchId") ?: d.id,
+                organizationId = orgId,
+                name = d.getString("name") ?: "",
+                code = d.getString("code") ?: "",
+                address = d.getString("address") ?: "",
+                active = d.getBoolean("active") ?: true
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch branches", cause = it) }
+    )
+
+    suspend fun listStaffMembers(orgId: String, limitCount: Long = 50L): AppResult<List<StaffMembership>> = runCatching {
+        val snap = firestore
+            .collection("organizations").document(orgId)
+            .collection("staff_memberships")
+            .whereEqualTo("organizationId", orgId)
+            .limit(limitCount)
+            .get()
+            .await()
+        snap.documents.map { d ->
+            StaffMembership(
+                uid = d.getString("uid") ?: d.id,
+                organizationId = orgId,
+                role = runCatching { StaffRole.valueOf(d.getString("role") ?: "AUDITOR") }
+                    .getOrDefault(StaffRole.AUDITOR),
+                branchIds = (d.get("branchIds") as? List<*>)?.filterIsInstance<String>() ?: emptyList(),
+                status = d.getString("status") ?: "REVOKED",
+                displayName = d.getString("displayName") ?: d.id
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch staff members", cause = it) }
+    )
+
+    suspend fun listGuarantors(orgId: String, customerId: String): AppResult<List<Guarantor>> = runCatching {
+        val snap = firestore
+            .collection("organizations").document(orgId)
+            .collection("customers").document(customerId)
+            .collection("guarantors")
+            .limit(20L)
+            .get()
+            .await()
+        snap.documents.map { d ->
+            Guarantor(
+                guarantorId = d.getString("guarantorId") ?: d.id,
+                organizationId = orgId,
+                fullName = d.getString("fullName") ?: "",
+                phone = d.getString("phone") ?: "",
+                relationship = d.getString("relationship") ?: "",
+                consentCaptured = d.getBoolean("consentCaptured") ?: false
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch guarantors", cause = it) }
+    )
+
+    suspend fun listCustomerDocuments(
+        orgId: String,
+        customerId: String
+    ): AppResult<List<CustomerDocumentRecord>> = runCatching {
+        val snap = firestore
+            .collection("organizations").document(orgId)
+            .collection("customers").document(customerId)
+            .collection("customer_documents")
+            .limit(50L)
+            .get()
+            .await()
+        snap.documents.map { d ->
+            CustomerDocumentRecord(
+                documentId = d.getString("documentId") ?: d.id,
+                organizationId = orgId,
+                customerId = customerId,
+                agreementId = d.getString("agreementId"),
+                kind = d.getString("kind") ?: "KYC_DOCUMENT",
+                fileName = d.getString("fileName") ?: "",
+                storagePath = d.getString("storagePath") ?: "",
+                mimeType = d.getString("mimeType") ?: "application/pdf",
+                uploadedAt = d.getString("uploadedAt") ?: ""
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch customer documents", cause = it) }
+    )
+
+    suspend fun listUserTenantLinks(uid: String, limitCount: Long = 10L): AppResult<List<UserTenantLink>> = runCatching {
+        val snap = firestore
+            .collection("user_links").document(uid)
+            .collection("tenants")
+            .limit(limitCount)
+            .get()
+            .await()
+        snap.documents.map { d ->
+            UserTenantLink(
+                organizationId = d.getString("organizationId") ?: d.id,
+                customerId = d.getString("customerId"),
+                role = d.getString("role") ?: "CUSTOMER",
+                updatedAt = d.getString("updatedAt") ?: ""
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to load linked organizations", cause = it) }
+    )
+
+    suspend fun listReceipts(
+        orgId: String,
+        onlyForUserUid: String? = null,
+        limitCount: Long = 50L
+    ): AppResult<List<ReceiptRecord>> = runCatching {
+        val base = firestore
+            .collection("organizations").document(orgId)
+            .collection("receipts")
+            .whereEqualTo("organizationId", orgId)
+        val query = if (onlyForUserUid != null) {
+            base.whereEqualTo("linkedUserId", onlyForUserUid).limit(limitCount)
+        } else {
+            base.limit(limitCount)
+        }
+        val snap = query.get().await()
+        snap.documents.map { d ->
+            ReceiptRecord(
+                receiptId = d.getString("receiptId") ?: d.id,
+                receiptNumber = d.getString("receiptNumber") ?: "",
+                agreementId = d.getString("agreementId") ?: "",
+                paymentId = d.getString("paymentId") ?: "",
+                amountPaise = d.getLong("amountPaise") ?: 0L,
+                method = runCatching { PaymentMethod.valueOf(d.getString("method") ?: "CASH") }
+                    .getOrDefault(PaymentMethod.CASH),
+                issuedAt = d.getString("issuedAt") ?: "",
+                storagePath = d.getString("storagePath") ?: ""
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch receipts", cause = it) }
+    )
+
+    suspend fun listDisputes(
+        orgId: String,
+        onlyForUserUid: String? = null,
+        limitCount: Long = 50L
+    ): AppResult<List<DisputeRecord>> = runCatching {
+        val base = firestore
+            .collection("organizations").document(orgId)
+            .collection("disputes")
+            .whereEqualTo("organizationId", orgId)
+        val query = if (onlyForUserUid != null) {
+            base.whereEqualTo("linkedUserId", onlyForUserUid).limit(limitCount)
+        } else {
+            base.limit(limitCount)
+        }
+        val snap = query.get().await()
+        snap.documents.map { d ->
+            DisputeRecord(
+                disputeId = d.getString("disputeId") ?: d.id,
+                organizationId = orgId,
+                agreementId = d.getString("agreementId") ?: "",
+                customerId = d.getString("customerId") ?: "",
+                reason = d.getString("reason") ?: "",
+                status = d.getString("status") ?: "OPEN",
+                createdAt = d.getString("createdAt") ?: "",
+                resolutionNote = d.getString("resolutionNote")
+            )
+        }
+    }.fold(
+        onSuccess = { AppResult.Success(it) },
+        onFailure = { AppResult.Error(it.message ?: "Failed to fetch disputes", cause = it) }
+    )
 
     // --- Authoritative Cloud Function Calls ---
     suspend fun callRecordPayment(
@@ -345,14 +564,141 @@ class EmiGuardFirebaseGateway @Inject constructor(
     suspend fun callReversePayment(
         orgId: String,
         paymentId: String,
-        reason: String
+        reason: String,
+        idempotencyKey: String? = null
     ): AppResult<Map<String, Any?>> = callFunction(
         name = "reversePayment",
-        payload = hashMapOf(
+        payload = hashMapOf<String, Any?>(
             "organizationId" to orgId,
             "paymentId" to paymentId,
             "reason" to reason
+        ).apply {
+            if (!idempotencyKey.isNullOrBlank()) put("idempotencyKey", idempotencyKey)
+        }
+    )
+
+    suspend fun callValidateStaffSession(orgId: String): AppResult<Map<String, Any?>> = callFunction(
+        name = "validateStaffSession",
+        payload = hashMapOf("organizationId" to orgId)
+    )
+
+    suspend fun callCreateOrganization(
+        organizationId: String,
+        name: String,
+        gstin: String = "",
+        supportPhone: String = "",
+        supportEmail: String = ""
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "createOrganization",
+        payload = hashMapOf(
+            "organizationId" to organizationId,
+            "name" to name,
+            "gstin" to gstin,
+            "supportPhone" to supportPhone,
+            "supportEmail" to supportEmail
         )
+    )
+
+    suspend fun callCreateBranch(
+        orgId: String,
+        branchId: String,
+        name: String,
+        code: String,
+        address: String
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "createBranch",
+        payload = hashMapOf(
+            "organizationId" to orgId,
+            "branchId" to branchId,
+            "name" to name,
+            "code" to code,
+            "address" to address
+        )
+    )
+
+    suspend fun callInviteOrUpdateStaff(
+        orgId: String,
+        targetUid: String,
+        role: StaffRole,
+        status: String,
+        displayName: String,
+        branchIds: List<String> = emptyList()
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "inviteOrUpdateStaff",
+        payload = hashMapOf(
+            "organizationId" to orgId,
+            "targetUid" to targetUid,
+            "role" to role.name,
+            "status" to status,
+            "displayName" to displayName,
+            "branchIds" to branchIds
+        )
+    )
+
+    suspend fun callAddGuarantor(
+        orgId: String,
+        customerId: String,
+        fullName: String,
+        phone: String,
+        relationship: String,
+        consentCaptured: Boolean
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "addGuarantor",
+        payload = hashMapOf(
+            "organizationId" to orgId,
+            "customerId" to customerId,
+            "fullName" to fullName,
+            "phone" to phone,
+            "relationship" to relationship,
+            "consentCaptured" to consentCaptured
+        )
+    )
+
+    suspend fun callRegisterCustomerDocument(
+        orgId: String,
+        customerId: String,
+        kind: String,
+        fileName: String,
+        storagePath: String,
+        mimeType: String = "application/pdf",
+        agreementId: String? = null
+    ): AppResult<Map<String, Any?>> {
+        val docType = when (kind.trim().uppercase()) {
+            "KYC_ID", "ID_PROOF", "ADDRESS_PROOF" -> "KYC_ID"
+            "CUSTOMER_PHOTO", "PHOTO" -> "CUSTOMER_PHOTO"
+            "SIGNATURE" -> "SIGNATURE"
+            else -> "OTHER"
+        }
+        return callFunction(
+            name = "registerCustomerDocument",
+            payload = hashMapOf<String, Any?>(
+                "organizationId" to orgId,
+                "customerId" to customerId,
+                "documentType" to docType,
+                "storagePath" to storagePath,
+                "contentType" to mimeType
+            )
+        )
+    }
+
+    suspend fun callSaveNotificationPreferences(
+        orgId: String,
+        upcomingReminders: Boolean,
+        lockScreenSafeMode: Boolean,
+        fcmToken: String? = null
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "saveNotificationPreferences",
+        payload = hashMapOf<String, Any?>(
+            "organizationId" to orgId,
+            "upcomingReminders" to upcomingReminders,
+            "dueTodayReminders" to true,
+            "overdueReminders" to true,
+            "paymentConfirmations" to true,
+            "disputeUpdates" to true,
+            "lockScreenSafeMode" to lockScreenSafeMode
+        ).apply {
+            if (!fcmToken.isNullOrBlank()) put("fcmToken", fcmToken)
+        }
     )
 
     suspend fun callCreateSaleAtomic(payload: Map<String, Any?>): AppResult<Map<String, Any?>> =
@@ -375,6 +721,22 @@ class EmiGuardFirebaseGateway @Inject constructor(
             "agreementId" to agreementId,
             "reason" to reason,
             "action" to "CREATE"
+        )
+    )
+
+    suspend fun callResolveDispute(
+        orgId: String,
+        agreementId: String,
+        disputeId: String,
+        resolutionNote: String
+    ): AppResult<Map<String, Any?>> = callFunction(
+        name = "createOrResolveDispute",
+        payload = hashMapOf(
+            "organizationId" to orgId,
+            "agreementId" to agreementId,
+            "disputeId" to disputeId,
+            "resolutionNote" to resolutionNote,
+            "action" to "RESOLVE"
         )
     )
 
@@ -420,14 +782,17 @@ class EmiGuardFirebaseGateway @Inject constructor(
     suspend fun callGenerateDocument(
         orgId: String,
         agreementId: String,
-        kind: DocumentKind
+        kind: DocumentKind,
+        paymentId: String? = null
     ): AppResult<Map<String, Any?>> = callFunction(
         name = "generateFinancialDocument",
-        payload = hashMapOf(
+        payload = hashMapOf<String, Any?>(
             "organizationId" to orgId,
             "agreementId" to agreementId,
             "kind" to kind.name
-        )
+        ).apply {
+            if (!paymentId.isNullOrBlank()) put("paymentId", paymentId)
+        }
     )
 
     suspend fun listCompatibilityRegistry(
