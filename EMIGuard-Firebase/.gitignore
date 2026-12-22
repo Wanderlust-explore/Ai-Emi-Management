@@ -1,0 +1,33 @@
+# Android / Gradle
+.gradle/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+keystore.properties
+signing.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Firebase secrets & local emulator state (never commit live configs with real secrets)
+service-account*.json
+firebase-debug*.log
+firestore-debug*.log
+ui-debug*.log
+pubsub-debug*.log
+.firebase/
+functions/lib/
+functions/node_modules/
+firebase/node_modules/
+
+# Keep template google-services files, ignore real developer credentials if copied locally
+app-admin/src/*/google-services.json
+app-customer/src/*/google-services.json
+!app-admin/src/*/google-services.example.json
+!app-customer/src/*/google-services.example.json

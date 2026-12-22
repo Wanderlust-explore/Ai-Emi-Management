@@ -1,0 +1,6 @@
+{
+  "name": "EMIGuard-Firebase",
+  "description": "Native Android dual-app EMI financing ecosystem (Kotlin/Jetpack Compose) with multi-tenant Firebase Cloud Functions backend, security rules, EMI engine, tests, and documentation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

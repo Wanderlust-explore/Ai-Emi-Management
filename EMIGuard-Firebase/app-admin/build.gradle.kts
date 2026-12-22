@@ -1,0 +1,119 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.ksp)
+    alias(libs.plugins.hilt)
+    alias(libs.plugins.google.services)
+    alias(libs.plugins.firebase.crashlytics)
+}
+
+android {
+    namespace = "in.emiguard.admin"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "in.emiguard.admin"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("boolean", "REAL_DEVICE_RESTRICTIONS_ENABLED", "false")
+    }
+
+    flavorDimensions += "env"
+    productFlavors {
+        create("dev") {
+            dimension = "env"
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+            buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "true")
+            resValue("string", "app_name", "EMIGuard Admin (Dev)")
+        }
+        create("staging") {
+            dimension = "env"
+            applicationIdSuffix = ".staging"
+            versionNameSuffix = "-staging"
+            buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "false")
+            resValue("string", "app_name", "EMIGuard Admin (Staging)")
+        }
+        create("prod") {
+            dimension = "env"
+            buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "false")
+            resValue("string", "app_name", "EMIGuard Admin")
+        }
+    }
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+            isDebuggable = true
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // Release signing credentials are supplied via environment variables / local keystore.properties.
+            // Never commit keystores or passwords to source control.
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+    lint {
+        abortOnError = true
+        warningsAsErrors = false
+        checkReleaseBuilds = true
+    }
+}
+
+dependencies {
+    implementation(project(":core-common"))
+    implementation(project(":core-model"))
+    implementation(project(":core-designsystem"))
+    implementation(project(":core-network"))
+    implementation(project(":core-firebase"))
+    implementation(project(":core-database"))
+    implementation(project(":core-security"))
+
+    implementation(project(":feature-auth"))
+    implementation(project(":feature-customers"))
+    implementation(project(":feature-inventory"))
+    implementation(project(":feature-sales"))
+    implementation(project(":feature-agreements"))
+    implementation(project(":feature-payments"))
+    implementation(project(":feature-reports"))
+    implementation(project(":feature-notifications"))
+    implementation(project(":feature-support"))
+    implementation(project(":feature-compatibility"))
+
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.splashscreen)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.viewmodel.compose)
+    implementation(libs.androidx.compose.material3.window.size)
+    implementation(libs.hilt.android)
+    ksp(libs.hilt.compiler)
+    implementation(libs.hilt.navigation.compose)
+    implementation(libs.timber)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(project(":core-testing"))
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.junit)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+}

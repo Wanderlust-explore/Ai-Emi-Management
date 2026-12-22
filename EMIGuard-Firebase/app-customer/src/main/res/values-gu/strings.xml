@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">EMIGuard</string>
+    <string name="tab_home">હોમ</string>
+    <string name="tab_installments">હપ્તા</string>
+    <string name="tab_payments">ચુકવણી</string>
+    <string name="tab_support">સહાય</string>
+    <string name="tab_profile">પ્રોફાઇલ</string>
+    <string name="outstanding_balance">બાકી રકમ</string>
+    <string name="total_paid">કુલ ચુકવણી</string>
+    <string name="next_installment">આગળનો હપ્તો</string>
+    <string name="sign_out_wipe">લૉગઆઉટ કરો અને કૅશ સાફ કરો</string>
+</resources>

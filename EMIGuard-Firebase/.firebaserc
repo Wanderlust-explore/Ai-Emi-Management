@@ -1,0 +1,10 @@
+{
+  "projects": {
+    "default": "emiguard-dev-placeholder",
+    "dev": "emiguard-dev-placeholder",
+    "staging": "emiguard-staging-placeholder",
+    "prod": "emiguard-prod-placeholder"
+  },
+  "targets": {},
+  "etags": {}
+}

@@ -1,0 +1,19 @@
+{
+  "project_info": {
+    "project_number": "000000000000",
+    "project_id": "emiguard-prod-placeholder",
+    "storage_bucket": "emiguard-prod-placeholder.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:000000000000:android:0000000000000003",
+        "android_client_info": { "package_name": "in.emiguard.admin" }
+      },
+      "oauth_client": [],
+      "api_key": [{ "current_key": "REPLACE_WITH_REAL_PROD_KEY_LOCALLY" }],
+      "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -1,0 +1,243 @@
+package `in`.emiguard.feature.sales
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import `in`.emiguard.core.common.InrFormatter
+import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
+import `in`.emiguard.core.model.Customer
+import `in`.emiguard.core.model.DeviceItem
+import `in`.emiguard.core.model.DeviceStatus
+import `in`.emiguard.core.model.EmiCalculationRequest
+import `in`.emiguard.core.model.EmiCalculator
+import `in`.emiguard.core.model.InterestMethod
+import java.time.LocalDate
+import java.util.UUID
+
+data class NewSaleSubmission(
+    val customerId: String,
+    val deviceId: String,
+    val agreementNumber: String,
+    val downPaymentPaise: Long,
+    val annualRateBps: Int,
+    val tenureMonths: Int,
+    val processingFeePaise: Long,
+    val method: InterestMethod,
+    val firstDueDate: String,
+    val idempotencyKey: String,
+    val consentAccepted: Boolean,
+    val kfsAccepted: Boolean
+)
+
+@Composable
+fun NewSaleWizardScreen(
+    customers: List<Customer>,
+    devices: List<DeviceItem>,
+    onSubmitSale: (NewSaleSubmission) -> Unit
+) {
+    var step by remember { mutableIntStateOf(1) }
+    var selectedCustomer by remember { mutableStateOf(customers.firstOrNull()) }
+    var selectedDevice by remember { mutableStateOf(devices.firstOrNull { it.status == DeviceStatus.AVAILABLE }) }
+    var priceRupees by remember { mutableStateOf("20000") }
+    var downPaymentRupees by remember { mutableStateOf("5000") }
+    var annualRatePercent by remember { mutableStateOf("12") }
+    var tenureMonths by remember { mutableStateOf("6") }
+    var method by remember { mutableStateOf(InterestMethod.FLAT_RATE) }
+    var agreementNumber by remember { mutableStateOf("SE-2027-0001") }
+    var consentAccepted by remember { mutableStateOf(false) }
+    var kfsAccepted by remember { mutableStateOf(false) }
+    val idempotencyKey = remember { "sale_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
+
+    val preview = remember(priceRupees, downPaymentRupees, annualRatePercent, tenureMonths, method) {
+        val price = (priceRupees.toLongOrNull() ?: 20000L) * 100L
+        val down = (downPaymentRupees.toLongOrNull() ?: 0L) * 100L
+        val rateBps = ((annualRatePercent.toDoubleOrNull() ?: 0.0) * 100.0).toInt()
+        val tenure = (tenureMonths.toIntOrNull() ?: 6).coerceIn(1, 60)
+        runCatching {
+            EmiCalculator.calculateSchedule(
+                EmiCalculationRequest(
+                    productPricePaise = price,
+                    downPaymentPaise = down,
+                    annualRateBps = rateBps,
+                    tenureMonths = tenure,
+                    processingFeePaise = 0L,
+                    method = method,
+                    firstDueDate = LocalDate.now().plusMonths(1),
+                    roundToRupee = true
+                )
+            )
+        }.getOrNull()
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(EmiGuardSpacing.Lg)
+    ) {
+        Text("New EMI Sale Wizard", style = MaterialTheme.typography.headlineMedium)
+        Text("Step $step of 4", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+        LinearProgressIndicator(progress = { step / 4f }, modifier = Modifier.fillMaxWidth())
+        Spacer(modifier = Modifier.height(EmiGuardSpacing.Lg))
+
+        when (step) {
+            1 -> {
+                Text("1. Select Customer & Consent", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                customers.forEach { cust ->
+                    Card(
+                        onClick = { selectedCustomer = cust },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = EmiGuardSpacing.Xs),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (selectedCustomer?.customerId == cust.customerId)
+                                MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(EmiGuardSpacing.Md)) {
+                            Text(cust.fullName, style = MaterialTheme.typography.titleMedium)
+                            Text(cust.phone, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+            2 -> {
+                Text("2. Select Available Inventory", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                val available = devices.filter { it.status == DeviceStatus.AVAILABLE }
+                available.forEach { dev ->
+                    Card(
+                        onClick = { selectedDevice = dev },
+                        modifier = Modifier.fillMaxWidth().padding(vertical = EmiGuardSpacing.Xs),
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (selectedDevice?.deviceId == dev.deviceId)
+                                MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(EmiGuardSpacing.Md)) {
+                            Text(dev.productId, style = MaterialTheme.typography.titleMedium)
+                            Text("IMEI: ${dev.imei1 ?: dev.serialNumber ?: "—"}", style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+            3 -> {
+                Text("3. Financing Terms & Live Preview", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = method == InterestMethod.FLAT_RATE, onClick = { method = InterestMethod.FLAT_RATE }, label = { Text("Flat") })
+                    FilterChip(selected = method == InterestMethod.REDUCING_BALANCE, onClick = { method = InterestMethod.REDUCING_BALANCE }, label = { Text("Reducing") })
+                    FilterChip(selected = method == InterestMethod.ZERO_INTEREST, onClick = { method = InterestMethod.ZERO_INTEREST }, label = { Text("0% Promo") })
+                }
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                OutlinedTextField(value = priceRupees, onValueChange = { priceRupees = it }, label = { Text("Product Price (₹)") }, modifier = Modifier.fillMaxWidth())
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                OutlinedTextField(value = downPaymentRupees, onValueChange = { downPaymentRupees = it }, label = { Text("Down Payment (₹)") }, modifier = Modifier.fillMaxWidth())
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                OutlinedTextField(value = annualRatePercent, onValueChange = { annualRatePercent = it }, label = { Text("Annual Interest Rate (%)") }, modifier = Modifier.fillMaxWidth())
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                OutlinedTextField(value = tenureMonths, onValueChange = { tenureMonths = it }, label = { Text("Tenure (Months)") }, modifier = Modifier.fillMaxWidth())
+
+                preview?.let { p ->
+                    Spacer(modifier = Modifier.height(EmiGuardSpacing.Md))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(modifier = Modifier.padding(EmiGuardSpacing.Md)) {
+                            Text("Principal: ${InrFormatter.formatPaise(p.principalPaise)}")
+                            Text("Total Interest: ${InrFormatter.formatPaise(p.totalInterestPaise)}")
+                            Text("Total Repayment: ${InrFormatter.formatPaise(p.totalRepaymentPaise)}", style = MaterialTheme.typography.titleMedium)
+                            Text("Monthly EMI: ${InrFormatter.formatPaise(p.regularInstallmentPaise)}")
+                        }
+                    }
+                }
+            }
+            4 -> {
+                Text("4. Key Facts Statement & Acceptance", style = MaterialTheme.typography.titleMedium)
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                OutlinedTextField(
+                    value = agreementNumber,
+                    onValueChange = { agreementNumber = it },
+                    label = { Text("Agreement Reference Number") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = kfsAccepted, onCheckedChange = { kfsAccepted = it })
+                    Text("Customer reviewed Key Facts Statement (KFS)", style = MaterialTheme.typography.labelLarge)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = consentAccepted, onCheckedChange = { consentAccepted = it })
+                    Text("Explicit customer financing & privacy consent captured", style = MaterialTheme.typography.labelLarge)
+                }
+                Text(
+                    "Authoritative schedule totals and IMEI reservation locks will be computed atomically on Firebase Cloud Functions.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(EmiGuardSpacing.Lg))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
+            if (step > 1) {
+                OutlinedButton(onClick = { step -= 1 }, modifier = Modifier.weight(1f)) { Text("Back") }
+            }
+            Button(
+                onClick = {
+                    if (step < 4) {
+                        step += 1
+                    } else if (selectedCustomer != null && selectedDevice != null && consentAccepted && kfsAccepted) {
+                        onSubmitSale(
+                            NewSaleSubmission(
+                                customerId = selectedCustomer!!.customerId,
+                                deviceId = selectedDevice!!.deviceId,
+                                agreementNumber = agreementNumber,
+                                downPaymentPaise = (downPaymentRupees.toLongOrNull() ?: 0L) * 100L,
+                                annualRateBps = ((annualRatePercent.toDoubleOrNull() ?: 0.0) * 100.0).toInt(),
+                                tenureMonths = (tenureMonths.toIntOrNull() ?: 6).coerceIn(1, 60),
+                                processingFeePaise = 0L,
+                                method = method,
+                                firstDueDate = LocalDate.now().plusMonths(1).toString(),
+                                idempotencyKey = idempotencyKey,
+                                consentAccepted = consentAccepted,
+                                kfsAccepted = kfsAccepted
+                            )
+                        )
+                    }
+                },
+                enabled = step < 4 || (selectedCustomer != null && selectedDevice != null && consentAccepted && kfsAccepted),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (step < 4) "Next" else "Create Atomic Sale")
+            }
+        }
+    }
+}

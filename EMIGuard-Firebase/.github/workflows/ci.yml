@@ -1,0 +1,304 @@
+name: EMIGuard-Firebase CI & APK Build
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Firebase build environment flavor"
+        required: true
+        default: "dev"
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+
+permissions:
+  contents: read
+
+env:
+  JAVA_VERSION: "17"
+  GRADLE_VERSION: "8.11.1"
+  NODE_VERSION: "22"
+  EMIGUARD_ENV: ${{ inputs.environment || 'dev' }}
+
+jobs:
+  backend-and-emulator-tests:
+    name: Cloud Functions, Financial Engine & Security Rules
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: functions/package-lock.json
+
+      - name: Setup Java 17 (required by Firebase Emulator Suite)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Install Cloud Functions dependencies
+        working-directory: functions
+        run: npm ci
+
+      - name: Build TypeScript Cloud Functions
+        working-directory: functions
+        run: npm run build
+
+      - name: Run Cloud Functions & EMI engine tests
+        working-directory: functions
+        run: npm test
+
+      - name: Install Firebase Rules test dependencies
+        working-directory: firebase
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+
+      - name: Install Firebase CLI
+        run: npm install -g firebase-tools@15
+
+      - name: Run Firestore & Storage security-rule tests against Emulator
+        working-directory: firebase
+        run: |
+          firebase emulators:exec --config ../firebase.json --project demo-emiguard-test \
+            --only firestore,storage "npm test"
+
+      - name: Upload backend test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-logs
+          path: |
+            functions/test-results/
+            firebase/test-results/
+          if-no-files-found: ignore
+
+  android-shared-and-unit-tests:
+    name: Android Shared Modules & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Bootstrap Gradle wrapper if missing
+        run: |
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }} --distribution-type bin
+          fi
+          chmod +x gradlew
+
+      - name: Ensure CI google-services.json templates exist
+        run: |
+          for app in app-admin app-customer; do
+            for env in dev staging prod; do
+              target="$app/src/$env/google-services.json"
+              if [ ! -f "$target" ]; then
+                cp "$app/src/$env/google-services.example.json" "$target"
+              fi
+            done
+          done
+
+      - name: Compile shared Kotlin & Android modules
+        run: >
+          ./gradlew :core-common:test :core-model:test
+          :core-designsystem:compileDebugKotlin
+          :core-network:testDebugUnitTest
+          :core-firebase:compileDebugKotlin
+          :core-database:compileDebugKotlin
+          :core-security:testDebugUnitTest
+          :feature-auth:testDebugUnitTest
+          :feature-customers:compileDebugKotlin
+          :feature-inventory:compileDebugKotlin
+          :feature-sales:testDebugUnitTest
+          :feature-agreements:compileDebugKotlin
+          :feature-payments:testDebugUnitTest
+          :feature-reports:compileDebugKotlin
+          :feature-notifications:compileDebugKotlin
+          :feature-support:compileDebugKotlin
+          :feature-compatibility:compileDebugKotlin
+          --stacktrace
+
+      - name: Upload shared module unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-unit-test-reports
+          path: |
+            core-*/build/reports/tests/
+            feature-*/build/reports/tests/
+          if-no-files-found: ignore
+
+  android-admin-build:
+    name: Build & Test EMIGuard Admin APK
+    runs-on: ubuntu-latest
+    needs: android-shared-and-unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Bootstrap Gradle wrapper if missing
+        run: |
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }} --distribution-type bin
+          fi
+          chmod +x gradlew
+
+      - name: Ensure Admin google-services.json exists for CI
+        run: |
+          target="app-admin/src/${{ env.EMIGUARD_ENV }}/google-services.json"
+          if [ ! -f "$target" ]; then
+            cp "app-admin/src/${{ env.EMIGUARD_ENV }}/google-services.example.json" "$target"
+          fi
+
+      - name: Capitalize environment name
+        id: flavor
+        run: |
+          ENV_NAME="${{ env.EMIGUARD_ENV }}"
+          CAP="$(echo "${ENV_NAME:0:1}" | tr '[:lower:]' '[:upper:]')${ENV_NAME:1}"
+          echo "name=$CAP" >> "$GITHUB_OUTPUT"
+
+      - name: Compile, unit test, lint, and assemble Admin debug APK
+        run: |
+          ./gradlew :app-admin:compile${{ steps.flavor.outputs.name }}DebugKotlin \
+            :app-admin:test${{ steps.flavor.outputs.name }}DebugUnitTest \
+            :app-admin:lint${{ steps.flavor.outputs.name }}Debug \
+            :app-admin:assemble${{ steps.flavor.outputs.name }}Debug \
+            --stacktrace
+
+      - name: Prepare Admin APK artifact
+        run: |
+          mkdir -p artifacts
+          cp app-admin/build/outputs/apk/${{ env.EMIGUARD_ENV }}/debug/*.apk artifacts/EMIGuard-Admin-debug.apk
+
+      - name: Upload EMIGuard-Admin-debug.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: EMIGuard-Admin-debug.apk
+          path: artifacts/EMIGuard-Admin-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Admin lint & test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-lint-and-test-reports
+          path: |
+            app-admin/build/reports/tests/
+            app-admin/build/reports/lint-results-*.html
+            app-admin/build/reports/lint-results-*.xml
+          if-no-files-found: ignore
+
+  android-customer-build:
+    name: Build & Test EMIGuard Customer APK
+    runs-on: ubuntu-latest
+    needs: android-shared-and-unit-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Bootstrap Gradle wrapper if missing
+        run: |
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            gradle wrapper --gradle-version ${{ env.GRADLE_VERSION }} --distribution-type bin
+          fi
+          chmod +x gradlew
+
+      - name: Ensure Customer google-services.json exists for CI
+        run: |
+          target="app-customer/src/${{ env.EMIGUARD_ENV }}/google-services.json"
+          if [ ! -f "$target" ]; then
+            cp "app-customer/src/${{ env.EMIGUARD_ENV }}/google-services.example.json" "$target"
+          fi
+
+      - name: Capitalize environment name
+        id: flavor
+        run: |
+          ENV_NAME="${{ env.EMIGUARD_ENV }}"
+          CAP="$(echo "${ENV_NAME:0:1}" | tr '[:lower:]' '[:upper:]')${ENV_NAME:1}"
+          echo "name=$CAP" >> "$GITHUB_OUTPUT"
+
+      - name: Compile, unit test, lint, and assemble Customer debug APK
+        run: |
+          ./gradlew :app-customer:compile${{ steps.flavor.outputs.name }}DebugKotlin \
+            :app-customer:test${{ steps.flavor.outputs.name }}DebugUnitTest \
+            :app-customer:lint${{ steps.flavor.outputs.name }}Debug \
+            :app-customer:assemble${{ steps.flavor.outputs.name }}Debug \
+            --stacktrace
+
+      - name: Prepare Customer APK artifact
+        run: |
+          mkdir -p artifacts
+          cp app-customer/build/outputs/apk/${{ env.EMIGUARD_ENV }}/debug/*.apk artifacts/EMIGuard-Customer-debug.apk
+
+      - name: Upload EMIGuard-Customer-debug.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: EMIGuard-Customer-debug.apk
+          path: artifacts/EMIGuard-Customer-debug.apk
+          if-no-files-found: error
+
+      - name: Upload Customer lint & test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-lint-and-test-reports
+          path: |
+            app-customer/build/reports/tests/
+            app-customer/build/reports/lint-results-*.html
+            app-customer/build/reports/lint-results-*.xml
+          if-no-files-found: ignore

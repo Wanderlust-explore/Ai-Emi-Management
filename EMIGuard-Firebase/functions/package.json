@@ -1,0 +1,24 @@
+{
+  "name": "emiguard-functions",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Trusted Firebase Cloud Functions backend for EMIGuard-Firebase",
+  "engines": {
+    "node": "22"
+  },
+  "main": "lib/index.js",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test lib/test/emi-and-backend.test.js lib/test/compatibility-and-safety.test.js",
+    "serve": "npm run build && firebase emulators:start --only functions",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.1",
+    "firebase-functions": "^6.1.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,25 @@
+#!/bin/sh
+# EMIGuard-Firebase Gradle wrapper launcher.
+# NOTE: Because this repository was generated in a headless Node-only workspace without Java/Gradle,
+# gradle/wrapper/gradle-wrapper.jar is NOT committed as a binary blob.
+# Run `gradle wrapper --gradle-version 8.11.1` once locally or rely on the GitHub Actions CI bootstrap step.
+
+set -e
+APP_HOME="$(cd "$(dirname "$0")" && pwd)"
+CLASSPATH="$APP_HOME/gradle/wrapper/gradle-wrapper.jar"
+
+if [ ! -f "$CLASSPATH" ]; then
+    echo "ERROR: gradle/wrapper/gradle-wrapper.jar not found." >&2
+    echo "Bootstrap with Gradle 8.11.1 installed:" >&2
+    echo "  gradle wrapper --gradle-version 8.11.1 --distribution-type bin" >&2
+    echo "Or run in Android Studio (it will generate the wrapper automatically)." >&2
+    exit 1
+fi
+
+if [ -n "$JAVA_HOME" ]; then
+    JAVACMD="$JAVA_HOME/bin/java"
+else
+    JAVACMD="java"
+fi
+
+exec "$JAVACMD" -Xmx64m -Xms64m -classpath "$CLASSPATH" org.gradle.wrapper.GradleWrapperMain "$@"

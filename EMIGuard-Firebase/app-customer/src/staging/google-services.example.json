@@ -1,0 +1,19 @@
+{
+  "project_info": {
+    "project_number": "000000000000",
+    "project_id": "emiguard-staging-placeholder",
+    "storage_bucket": "emiguard-staging-placeholder.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:000000000000:android:0000000000000102",
+        "android_client_info": { "package_name": "in.emiguard.customer.staging" }
+      },
+      "oauth_client": [],
+      "api_key": [{ "current_key": "REPLACE_WITH_REAL_STAGING_KEY_LOCALLY" }],
+      "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+    }
+  ],
+  "configuration_version": "1"
+}
