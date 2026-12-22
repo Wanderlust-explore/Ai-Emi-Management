@@ -6,7 +6,7 @@ Bounded retry wrapper for Gradle invocations hitting transient network errors
 Design invariants:
 - Max 3 attempts (configurable via MAX_ATTEMPTS) with exponential backoff (30s, 60s).
 - Respects Retry-After headers when present (clamped to 5..180 seconds).
-- NEVER retries deterministic Kotlin compilation, Lint, or test-assertion failures.
+- NEVER retries deterministic Kotlin compilation, Lint, test-assertion, or Gradle variant-selection failures.
 - Preserves full output logs for every attempt under LOG_DIR (/tmp/gradle-retry-logs).
 - Exits with the exact non-zero exit code if all attempts fail.
 - Never adds --refresh-dependencies or weakens TLS validation.
@@ -53,6 +53,13 @@ DETERMINISTIC_PATTERNS = [
     re.compile(r"Lint found \d+ errors", re.I),
     re.compile(r"Duplicate resources", re.I),
     re.compile(r"java\.lang\.AssertionError", re.I),
+    re.compile(r"Cannot choose between the following variants", re.I),
+    re.compile(r"No matching variant of", re.I),
+    re.compile(r"No variants of .+ match the consumer attributes", re.I),
+    re.compile(r"Multiple variants exist", re.I),
+    re.compile(r"Could not determine the dependencies of task", re.I),
+    re.compile(r"Failed to transform .+\.jar", re.I),
+    re.compile(r"incompatible with the consumer attributes", re.I),
 ]
 
 RETRY_AFTER_RE = re.compile(r"Retry-After\s*[:=]\s*([^\r\n]+)", re.I)

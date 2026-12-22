@@ -217,18 +217,6 @@ jobs:
             done
           done
 
-      - name: Warm Admin & Customer dependency caches once (bounded retry)
-        env:
-          RETRY_RUN_LABEL: ci-warm-deps
-        run: >
-          python3 ../.github/scripts/gradle-retry.py --
-          ./gradlew
-          --init-script ../.github/scripts/warm-deps.init.gradle.kts
-          :app-admin:warmDependencyCache
-          :app-customer:warmDependencyCache
-          --max-workers=2
-          --stacktrace
-
       - name: Compile shared Kotlin & Android modules and run unit tests (bounded retry)
         env:
           RETRY_RUN_LABEL: ci-shared-modules
