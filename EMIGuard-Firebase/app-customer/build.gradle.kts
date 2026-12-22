@@ -24,10 +24,19 @@ android {
 
     flavorDimensions += "env"
     productFlavors {
+        create("demo") {
+            dimension = "env"
+            applicationIdSuffix = ".demo"
+            versionNameSuffix = "-demo"
+            buildConfigField("boolean", "IS_DEMO_MODE", "true")
+            buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "false")
+            resValue("string", "app_name", "EMIGuard (Demo)")
+        }
         create("dev") {
             dimension = "env"
             applicationIdSuffix = ".dev"
             versionNameSuffix = "-dev"
+            buildConfigField("boolean", "IS_DEMO_MODE", "false")
             buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "true")
             resValue("string", "app_name", "EMIGuard (Dev)")
         }
@@ -35,14 +44,22 @@ android {
             dimension = "env"
             applicationIdSuffix = ".staging"
             versionNameSuffix = "-staging"
+            buildConfigField("boolean", "IS_DEMO_MODE", "false")
             buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "false")
             resValue("string", "app_name", "EMIGuard (Staging)")
         }
         create("prod") {
             dimension = "env"
+            buildConfigField("boolean", "IS_DEMO_MODE", "false")
             buildConfigField("boolean", "USE_FIREBASE_EMULATORS", "false")
             resValue("string", "app_name", "EMIGuard")
         }
+    }
+
+    sourceSets {
+        getByName("dev").java.srcDir("src/firebaseEnv/kotlin")
+        getByName("staging").java.srcDir("src/firebaseEnv/kotlin")
+        getByName("prod").java.srcDir("src/firebaseEnv/kotlin")
     }
 
     buildTypes {
@@ -73,6 +90,14 @@ android {
         abortOnError = true
         warningsAsErrors = false
         checkReleaseBuilds = true
+    }
+}
+
+// Demo APKs must compile and install without any google-services.json credentials.
+tasks.configureEach {
+    val isDemoTask = name.contains("Demo", ignoreCase = true)
+    if (isDemoTask && (name.contains("GoogleServices", ignoreCase = true) || name.contains("Crashlytics", ignoreCase = true))) {
+        enabled = false
     }
 }
 

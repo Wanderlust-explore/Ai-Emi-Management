@@ -83,6 +83,14 @@ class EmiGuardMessagingService : FirebaseMessagingService() {
             .build()
 
         val id = (message.messageId?.hashCode() ?: System.currentTimeMillis().toInt())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            androidx.core.content.ContextCompat.checkSelfPermission(
+                this,
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         manager.notify(id, notification)
     }
 

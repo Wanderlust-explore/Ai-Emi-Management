@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">EMIGuard</string>
+    <!-- app_name is supplied per product flavor via resValue in app-customer/build.gradle.kts -->
     <string name="tab_home">Home</string>
     <string name="tab_installments">EMI</string>
     <string name="tab_payments">Payments</string>

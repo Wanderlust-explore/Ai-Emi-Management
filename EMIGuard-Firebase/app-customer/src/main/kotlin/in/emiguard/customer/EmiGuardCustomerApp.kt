@@ -28,6 +28,10 @@ class EmiGuardCustomerApp : Application() {
         if (BuildConfig.DEBUG) {
             Timber.plant(Timber.DebugTree())
         }
+        if (BuildConfig.IS_DEMO_MODE) {
+            Timber.i("EMIGuard Customer launched in isolated DEMO MODE (no Firebase initialized).")
+            return
+        }
         FirebaseApp.initializeApp(this)
         val appCheck = FirebaseAppCheck.getInstance()
         if (BuildConfig.DEBUG) {

@@ -1,5 +1,4 @@
 <resources>
-    <string name="app_name">EMIGuard</string>
     <string name="tab_home">होम</string>
     <string name="tab_installments">किस्त</string>
     <string name="tab_payments">भुगतान</string>

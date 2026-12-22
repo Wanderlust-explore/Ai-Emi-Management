@@ -608,6 +608,10 @@ class AdminMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
+            if (BuildConfig.IS_DEMO_MODE) {
+                AdminDemoEntry()
+                return@setContent
+            }
             val authVm: AuthViewModel = hiltViewModel()
             val adminVm: AdminMainViewModel = hiltViewModel()
             val authState by authVm.state.collectAsState()

@@ -177,6 +177,7 @@ class CustomerMainViewModel @Inject constructor(
                                 CachedInstallmentEntity(
                                     installmentId = it.installmentId,
                                     agreementId = it.agreementId,
+                                    ownerUid = uid,
                                     installmentNumber = it.installmentNumber,
                                     dueDate = it.dueDate,
                                     amountDuePaise = it.amountDuePaise,
@@ -234,7 +235,7 @@ class CustomerMainViewModel @Inject constructor(
                 }
                 val primaryCached = mappedAgrs.firstOrNull()
                 val cachedInsts = if (primaryCached != null) {
-                    offlineCacheDao.getInstallmentsOnce(primaryCached.agreementId).map { ci ->
+                    offlineCacheDao.getInstallmentsOnce(primaryCached.agreementId, uid).map { ci ->
                         Installment(
                             installmentId = ci.installmentId,
                             organizationId = primaryCached.organizationId,
@@ -350,6 +351,10 @@ class CustomerMainActivity : ComponentActivity() {
         latestDeepLinkUri.value = intent?.dataString
 
         setContent {
+            if (BuildConfig.IS_DEMO_MODE) {
+                CustomerDemoEntry()
+                return@setContent
+            }
             val authVm: AuthViewModel = hiltViewModel()
             val vm: CustomerMainViewModel = hiltViewModel()
             val authState by authVm.state.collectAsState()

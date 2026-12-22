@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -48,7 +49,6 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
-import `in`.emiguard.core.security.ParsedQrInvite
 import `in`.emiguard.core.security.QrInviteParser
 import java.util.concurrent.Executors
 
@@ -62,9 +62,10 @@ import java.util.concurrent.Executors
  * - Debounces duplicate scans so a single frame burst cannot submit repeated redemptions.
  * - Never auto-redeems without authenticated sign-in and explicit agreement/privacy consent.
  */
+@OptIn(ExperimentalGetImage::class)
 @Composable
 fun QrInviteScannerCard(
-    onInviteScanned: (ParsedQrInvite) -> Unit,
+    onInviteScanned: (QrInviteParser.ParsedInvite) -> Unit,
     onManualFallback: () -> Unit,
     modifier: Modifier = Modifier
 ) {
