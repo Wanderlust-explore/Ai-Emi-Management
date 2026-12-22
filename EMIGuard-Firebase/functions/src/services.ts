@@ -439,6 +439,8 @@ export class EmiGuardBackendService {
         }
       }
 
+      const existingProduct = await tx.get(`organizations/${orgId}/products/${productId}`);
+
       for (const lock of locks) {
         tx.set(`organizations/${orgId}/unique_reservations/${lock.key}`, {
           type: 'DEVICE_IDENTIFIER',
@@ -448,7 +450,6 @@ export class EmiGuardBackendService {
         });
       }
 
-      const existingProduct = await tx.get(`organizations/${orgId}/products/${productId}`);
       if (!existingProduct) {
         tx.set(`organizations/${orgId}/products/${productId}`, {
           productId,
@@ -946,6 +947,13 @@ export class EmiGuardBackendService {
           );
         }
 
+        // Read ALL documents required for redemption before scheduling any write
+        const installments = await tx.list(
+          `organizations/${orgId}/agreements/${agreementId}/installments`
+        );
+        const providerRecordPath = `organizations/${orgId}/financing_provider_records/prov_${agreementId}`;
+        const existingProviderRecord = await tx.get(providerRecordPath);
+
         // Success: reset rate limit bucket and consume invitation atomically
         tx.delete(rateLimitPath);
         tx.update(`organizations/${orgId}/customer_invitations/${inviteHash}`, {
@@ -966,9 +974,6 @@ export class EmiGuardBackendService {
           updatedAt: now,
         });
 
-        const installments = await tx.list(
-          `organizations/${orgId}/agreements/${agreementId}/installments`
-        );
         for (const inst of installments) {
           tx.update(
             `organizations/${orgId}/agreements/${agreementId}/installments/${inst.id}`,
@@ -982,10 +987,12 @@ export class EmiGuardBackendService {
           linkedAt: now,
         });
 
-        tx.update(`organizations/${orgId}/financing_provider_records/prov_${agreementId}`, {
-          linkedUserId: auth.uid,
-          lastSyncedAt: now,
-        });
+        if (existingProviderRecord) {
+          tx.update(providerRecordPath, {
+            linkedUserId: auth.uid,
+            lastSyncedAt: now,
+          });
+        }
 
         const consentId = this.store.generateId('consent');
         tx.set(`organizations/${orgId}/customer_consents/${consentId}`, {
@@ -1087,12 +1094,31 @@ export class EmiGuardBackendService {
       const rawInstallments = await tx.list(
         `organizations/${orgId}/agreements/${agreementId}/installments`
       );
+      const customerPath = `organizations/${orgId}/customers/${agreement.customerId as string}`;
+      const customer = await tx.get(customerPath);
+      const summaryPath = `organizations/${orgId}/daily_collection_summaries/${asOfDate}`;
+      const existingSummary = await tx.get(summaryPath);
+
       const installments = rawInstallments.map((doc) => doc.data as unknown as StoredInstallment);
 
+      // Phase 3: validate & compute all financial mutations before any write
       const { allocations } = allocatePaymentOldestFirst(installments, input.amountPaise, asOfDate);
       const paymentId = this.store.generateId('pay');
       const receiptId = this.store.generateId('rcpt');
 
+      const newTotalPaid = ((agreement.totalPaidPaise as number) ?? 0) + input.amountPaise;
+      const newOutstanding = (agreement.totalRepaymentPaise as number) - newTotalPaid;
+      const newStatus: AgreementStatus = newOutstanding === 0 ? 'COMPLETED' : 'ACTIVE';
+      const allocationIds: string[] = allocations.map(() => this.store.generateId('alloc'));
+      const receiptPathInfo = buildDocumentStoragePath(
+        orgId,
+        agreement.customerId as string,
+        agreement.agreementNumber as string,
+        'PAYMENT_RECEIPT',
+        receiptId
+      );
+
+      // Phase 4: schedule all writes strictly after all reads
       tx.set(idempPath, {
         type: 'PAYMENT_IDEMPOTENCY',
         paymentId,
@@ -1100,11 +1126,6 @@ export class EmiGuardBackendService {
         organizationId: orgId,
         createdAt: now,
       });
-
-      const newTotalPaid = ((agreement.totalPaidPaise as number) ?? 0) + input.amountPaise;
-      const newOutstanding = (agreement.totalRepaymentPaise as number) - newTotalPaid;
-      const newStatus: AgreementStatus = newOutstanding === 0 ? 'COMPLETED' : 'ACTIVE';
-      const allocationIds: string[] = allocations.map(() => this.store.generateId('alloc'));
 
       tx.set(`organizations/${orgId}/payments/${paymentId}`, {
         paymentId,
@@ -1158,9 +1179,8 @@ export class EmiGuardBackendService {
         updatedAt: now,
       });
 
-      const customer = await tx.get(`organizations/${orgId}/customers/${agreement.customerId as string}`);
       if (customer) {
-        tx.update(`organizations/${orgId}/customers/${agreement.customerId as string}`, {
+        tx.update(customerPath, {
           totalOutstandingPaise: Math.max(
             0,
             ((customer.totalOutstandingPaise as number) ?? 0) - input.amountPaise
@@ -1173,13 +1193,6 @@ export class EmiGuardBackendService {
         });
       }
 
-      const receiptPathInfo = buildDocumentStoragePath(
-        orgId,
-        agreement.customerId as string,
-        agreement.agreementNumber as string,
-        'PAYMENT_RECEIPT',
-        receiptId
-      );
       tx.set(`organizations/${orgId}/receipts/${receiptId}`, {
         receiptId,
         receiptNumber: `RCP-${receiptId.slice(-6).toUpperCase()}`,
@@ -1196,8 +1209,6 @@ export class EmiGuardBackendService {
       });
 
       // Update server-maintained daily collection summary
-      const summaryPath = `organizations/${orgId}/daily_collection_summaries/${asOfDate}`;
-      const existingSummary = await tx.get(summaryPath);
       tx.set(summaryPath, {
         dateKey: asOfDate,
         organizationId: orgId,
@@ -1350,6 +1361,13 @@ export class EmiGuardBackendService {
         );
       }
 
+      // Phase 1 (continued): read ALL installments, disputes, customer, and summary BEFORE any write
+      const installmentUpdates: Array<{
+        instPath: string;
+        amountPaidPaise: number;
+        status: 'PAID' | 'PARTIAL' | 'PENDING' | 'OVERDUE';
+        paidAt: string | null;
+      }> = [];
       for (const allocDoc of targetAllocs) {
         const instId = allocDoc.data.installmentId as string;
         const allocated = allocDoc.data.allocatedPaise as number;
@@ -1367,31 +1385,47 @@ export class EmiGuardBackendService {
                 : (inst.dueDate as string) < asOfDate
                   ? 'OVERDUE'
                   : 'PENDING';
-          tx.update(instPath, {
+          installmentUpdates.push({
+            instPath,
             amountPaidPaise: newPaid,
             status,
-            paidAt: status === 'PAID' ? inst.paidAt : null,
+            paidAt: status === 'PAID' ? ((inst.paidAt as string | null) ?? null) : null,
           });
         }
       }
 
-      const newTotalPaid = Math.max(0, ((agreement.totalPaidPaise as number) ?? 0) - amountPaise);
-      const newOutstanding = (agreement.totalRepaymentPaise as number) - newTotalPaid;
-      const wasCompleted = agreement.status === 'COMPLETED';
       const agreementDisputes = await tx.queryByField(
         `organizations/${orgId}/disputes`,
         'agreementId',
         agreementId,
         20
       );
+      const customerPath = `organizations/${orgId}/customers/${payment.customerId as string}`;
+      const customer = await tx.get(customerPath);
+      const summaryPath = `organizations/${orgId}/daily_collection_summaries/${asOfDate}`;
+      const existingSummary = await tx.get(summaryPath);
+
+      // Phase 3: compute all financial mutations before any write
+      const newTotalPaid = Math.max(0, ((agreement.totalPaidPaise as number) ?? 0) - amountPaise);
+      const newOutstanding = (agreement.totalRepaymentPaise as number) - newTotalPaid;
+      const wasCompleted = agreement.status === 'COMPLETED';
       const hasOpenDispute = agreementDisputes.some((d) => d.data.status === 'OPEN');
       const newStatus: AgreementStatus = hasOpenDispute
         ? 'DISPUTED'
         : newOutstanding === 0
           ? 'COMPLETED'
           : 'ACTIVE';
-
       const reversalId = this.store.generateId('rev');
+
+      // Phase 4: schedule all writes strictly after all reads
+      for (const upd of installmentUpdates) {
+        tx.update(upd.instPath, {
+          amountPaidPaise: upd.amountPaidPaise,
+          status: upd.status,
+          paidAt: upd.paidAt,
+        });
+      }
+
       tx.set(`organizations/${orgId}/payment_reversals/${reversalId}`, {
         reversalId,
         organizationId: orgId,
@@ -1422,11 +1456,8 @@ export class EmiGuardBackendService {
         updatedAt: now,
       });
 
-      const customer = await tx.get(
-        `organizations/${orgId}/customers/${payment.customerId as string}`
-      );
       if (customer) {
-        tx.update(`organizations/${orgId}/customers/${payment.customerId as string}`, {
+        tx.update(customerPath, {
           totalOutstandingPaise: ((customer.totalOutstandingPaise as number) ?? 0) + amountPaise,
           activeAgreementCount: wasCompleted
             ? ((customer.activeAgreementCount as number) ?? 0) + 1
@@ -1452,8 +1483,6 @@ export class EmiGuardBackendService {
         });
       }
 
-      const summaryPath = `organizations/${orgId}/daily_collection_summaries/${asOfDate}`;
-      const existingSummary = await tx.get(summaryPath);
       tx.set(summaryPath, {
         dateKey: asOfDate,
         organizationId: orgId,
@@ -1597,13 +1626,7 @@ export class EmiGuardBackendService {
         throw new DomainError('failed-precondition', `Dispute is already ${String(dispute.status)}`);
       }
 
-      tx.update(`organizations/${orgId}/disputes/${disputeId}`, {
-        status: 'RESOLVED',
-        resolutionNote: noteText,
-        resolvedByUid: auth.uid,
-        resolvedAt: now,
-      });
-
+      // Read sibling disputes strictly BEFORE updating the target dispute
       const otherDisputes = await tx.queryByField(
         `organizations/${orgId}/disputes`,
         'agreementId',
@@ -1613,6 +1636,13 @@ export class EmiGuardBackendService {
       const stillHasOpenDispute = otherDisputes.some(
         (d) => d.id !== disputeId && d.data.status === 'OPEN'
       );
+
+      tx.update(`organizations/${orgId}/disputes/${disputeId}`, {
+        status: 'RESOLVED',
+        resolutionNote: noteText,
+        resolvedByUid: auth.uid,
+        resolvedAt: now,
+      });
 
       if (!stillHasOpenDispute) {
         const restoredStatus: AgreementStatus =
@@ -1933,7 +1963,13 @@ export class EmiGuardBackendService {
     input: {
       organizationId: string;
       customerId: string;
-      documentType: 'KYC_ID' | 'CUSTOMER_PHOTO' | 'SIGNATURE' | 'OTHER';
+      documentType:
+        | 'KYC_ID'
+        | 'CUSTOMER_PHOTO'
+        | 'GUARANTOR_KYC'
+        | 'SIGNATURE'
+        | 'CONSENT_EVIDENCE'
+        | 'OTHER';
       storagePath: string;
       contentType: string;
     }
@@ -1942,12 +1978,24 @@ export class EmiGuardBackendService {
     const orgId = assertValidId(input.organizationId, 'organizationId');
     const customerId = assertValidId(input.customerId, 'customerId');
     const expectedPrefix = `organizations/${orgId}/customers/${customerId}/`;
+    const allowedContentTypes = new Set([
+      'image/jpeg',
+      'image/png',
+      'image/webp',
+      'application/pdf',
+    ]);
     if (
       typeof input.storagePath !== 'string' ||
       !input.storagePath.startsWith(expectedPrefix) ||
       input.storagePath.includes('..')
     ) {
       throw new DomainError('invalid-argument', 'Storage path escapes customer tenant boundary');
+    }
+    if (!allowedContentTypes.has(input.contentType)) {
+      throw new DomainError(
+        'invalid-argument',
+        'Unsupported document content type. Allowed: JPEG, PNG, WebP, PDF.'
+      );
     }
     const now = this.store.nowIso();
 

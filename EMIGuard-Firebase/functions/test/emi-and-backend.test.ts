@@ -982,3 +982,317 @@ describe('Phase 2 Regression Suite — Scale Reversal, Auth, Invite Security, Di
   });
 });
 
+describe('Phase 3 Regression Suite — ISS-023 Strict Firestore Read-Before-Write Transactions', () => {
+  it('InMemoryTransactionalStore throws immediately on get, list, or queryByField after any write', async () => {
+    const store = new InMemoryTransactionalStore('2027-03-01T10:00:00.000Z');
+    await store.runTransaction(async (tx) => {
+      tx.set('organizations/o1/seed/doc1', { a: 1 });
+    });
+
+    // get after set
+    await assert.rejects(
+      store.runTransaction(async (tx) => {
+        tx.set('organizations/o1/seed/doc2', { a: 2 });
+        await tx.get('organizations/o1/seed/doc1');
+      }),
+      /Firestore transaction violation: get/
+    );
+
+    // list after update
+    await assert.rejects(
+      store.runTransaction(async (tx) => {
+        tx.update('organizations/o1/seed/doc1', { a: 99 });
+        await tx.list('organizations/o1/seed');
+      }),
+      /Firestore transaction violation: list/
+    );
+
+    // queryByField after delete
+    await assert.rejects(
+      store.runTransaction(async (tx) => {
+        tx.delete('organizations/o1/seed/doc1');
+        await tx.queryByField('organizations/o1/seed', 'a', 1);
+      }),
+      /Firestore transaction violation: queryByField/
+    );
+
+    // Verify failed transactions rolled back cleanly (doc1 untouched, doc2 absent)
+    assert.equal(store.snapshotDoc('organizations/o1/seed/doc1')?.a, 1);
+    assert.equal(store.snapshotDoc('organizations/o1/seed/doc2'), null);
+  });
+
+  it('executes every transactional Cloud Function path cleanly under strict read-before-write enforcement', async () => {
+    const store = new InMemoryTransactionalStore('2027-03-01T08:00:00.000Z');
+    const svc = new EmiGuardBackendService(store);
+    const owner: AuthContext = { uid: 'p3-owner', emailVerified: true, phoneNumber: '+919900110001' };
+    const sales: AuthContext = { uid: 'p3-sales', emailVerified: true, phoneNumber: '+919900110002' };
+    const customer: AuthContext = { uid: 'p3-cust', emailVerified: false, phoneNumber: '+919800110003' };
+    const orgId = 'shivam-p3';
+
+    const { branchId } = await svc.createOrganization(owner, {
+      organizationId: orgId,
+      name: 'Shivam Electronics P3',
+      gstin: '24AAAAA0000A1Z5',
+      supportPhone: '+919900110001',
+      supportEmail: 'help@shivam-p3.in',
+      mainBranchName: 'Main',
+      mainBranchCode: 'MN',
+      address: 'Surat',
+    });
+    const branch2 = await svc.createBranch(owner, {
+      organizationId: orgId,
+      name: 'Katargam Branch',
+      code: 'KT',
+      address: 'Katargam, Surat',
+    });
+    assert.ok(branch2.branchId);
+
+    await svc.inviteOrUpdateStaff(owner, {
+      organizationId: orgId,
+      targetUid: sales.uid,
+      role: 'SALES_EXECUTIVE',
+      branchIds: [branchId],
+      status: 'ACTIVE',
+      displayName: 'P3 Sales',
+    });
+    const session = await svc.validateStaffSession(sales, { organizationId: orgId });
+    assert.equal(session.authorized, true);
+
+    const { customerId } = await svc.createCustomer(sales, {
+      organizationId: orgId,
+      branchId,
+      fullName: 'Kiran Joshi',
+      phone: '+919800110003',
+      address: 'Vesu, Surat',
+      consentGiven: true,
+    });
+    const guar = await svc.addGuarantor(sales, {
+      organizationId: orgId,
+      customerId,
+      fullName: 'Suresh Joshi',
+      phone: '+919800110004',
+      relationship: 'Father',
+      consentCaptured: true,
+    });
+    const doc = await svc.registerCustomerDocument(sales, {
+      organizationId: orgId,
+      customerId,
+      documentType: 'KYC_ID',
+      storagePath: `organizations/${orgId}/customers/${customerId}/kyc/id_front.jpg`,
+      contentType: 'image/jpeg',
+    });
+    assert.ok(doc.docId);
+
+    // Register product + two devices (tests existingProduct read-before-write on both new & existing product)
+    const dev1 = await svc.registerProductAndDevice(owner, {
+      organizationId: orgId,
+      branchId,
+      productId: 'prod-p3-1',
+      category: 'SMARTPHONE',
+      brand: 'OnePlus',
+      modelName: 'Nord CE 4',
+      purchasePricePaise: 1900000,
+      sellingPricePaise: 2400000,
+      imei1: '351122334455667',
+      imei2: '351122334455668',
+    });
+    const dev2 = await svc.registerProductAndDevice(owner, {
+      organizationId: orgId,
+      branchId,
+      productId: 'prod-p3-1',
+      category: 'SMARTPHONE',
+      brand: 'OnePlus',
+      modelName: 'Nord CE 4',
+      purchasePricePaise: 1900000,
+      sellingPricePaise: 2400000,
+      serialNumber: 'OP-P3-SN-002',
+    });
+    assert.ok(dev2.deviceId);
+
+    const sale = await svc.createSaleAtomic(owner, {
+      organizationId: orgId,
+      branchId,
+      customerId,
+      deviceId: dev1.deviceId,
+      agreementNumber: 'SE-P3-0001',
+      downPaymentPaise: 400000,
+      annualRateBps: 1200,
+      tenureMonths: 6,
+      processingFeePaise: 0,
+      method: 'FLAT_RATE',
+      firstDueDate: '2027-04-01',
+      roundToRupee: true,
+      guarantorId: guar.guarantorId,
+      idempotencyKey: 'p3-sale-001',
+      customerConsentAccepted: true,
+      kfsAccepted: true,
+    });
+
+    const inv1 = await svc.createCustomerInvitation(owner, {
+      organizationId: orgId,
+      customerId,
+      agreementId: sale.agreementId,
+    });
+    await svc.revokeCustomerInvitation(owner, {
+      organizationId: orgId,
+      inviteHash: inv1.inviteHash,
+    });
+    const inv2 = await svc.createCustomerInvitation(owner, {
+      organizationId: orgId,
+      customerId,
+      agreementId: sale.agreementId,
+    });
+    await svc.redeemCustomerInvitation(customer, {
+      organizationId: orgId,
+      inviteCode: inv2.qrPayload,
+      acceptedAgreementAndPrivacy: true,
+    });
+
+    // Multi-installment payment & full reversal (touches multiple installments, disputes, customer, daily summary)
+    const pay = await svc.recordPayment(owner, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      amountPaise: 1200000,
+      method: 'BANK_TRANSFER',
+      referenceNumber: 'NEFT-P3-1',
+      idempotencyKey: 'p3-pay-001',
+    });
+    assert.ok(pay.newOutstandingPaise > 0);
+
+    const rev = await svc.reversePayment(owner, {
+      organizationId: orgId,
+      paymentId: pay.paymentId,
+      reason: 'P3 strict tx multi-installment reversal check',
+      idempotencyKey: 'p3-rev-001',
+    });
+    assert.equal(rev.newOutstandingPaise, sale.totalRepaymentPaise);
+
+    // Open & resolve two disputes (exercises sibling dispute query before write)
+    const d1 = await svc.createOrResolveDispute(customer, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      action: 'CREATE',
+      reason: 'Check schedule item 1',
+    });
+    const d2 = await svc.createOrResolveDispute(customer, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      action: 'CREATE',
+      reason: 'Check schedule item 2',
+    });
+    await svc.createOrResolveDispute(owner, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      disputeId: d1.disputeId,
+      action: 'RESOLVE',
+      resolutionNote: 'Confirmed item 1 with customer',
+    });
+    await svc.createOrResolveDispute(owner, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      disputeId: d2.disputeId,
+      action: 'RESOLVE',
+      resolutionNote: 'Confirmed item 2 with customer',
+    });
+
+    const pdf = await svc.generateDocumentPdf(customer, {
+      organizationId: orgId,
+      agreementId: sale.agreementId,
+      kind: 'EMI_AGREEMENT',
+    });
+    assert.ok(pdf.pdfBuffer.toString('utf8').startsWith('%PDF-1.4'));
+
+    await svc.saveNotificationPreferences(customer, {
+      organizationId: orgId,
+      upcomingReminders: true,
+      dueTodayReminders: true,
+      overdueReminders: true,
+      paymentConfirmations: true,
+      disputeUpdates: true,
+      lockScreenSafeMode: true,
+    });
+
+    const compat = await svc.upsertCompatibilityEntry(owner, {
+      entryId: 'samsung-a55-a15',
+      organizationId: orgId,
+      manufacturer: 'SAMSUNG',
+      model: 'SM-A556E',
+      androidVersion: '15',
+      sdkInt: 35,
+      firmwareVersion: 'A556EXXU1AYB1',
+      supportedFeatures: [],
+      enrollmentTest: 'UNTESTED',
+      emergencyAccessTest: 'UNTESTED',
+      restorationTest: 'UNTESTED',
+      offlineRecoveryTest: 'UNTESTED',
+      permanentReleaseTest: 'UNTESTED',
+      compatibilityStatus: 'UNTESTED',
+      authorizationVerified: false,
+      authorizationSource: 'NONE',
+      recommendedProvider: 'SIMULATED_DEV',
+      lastTestedDate: null,
+      appVersion: '1.0.0',
+      evidenceSummary: 'P3 strict tx check',
+      knownLimitations: [],
+      updatedAt: store.nowIso(),
+    });
+    assert.equal(compat.entryId, 'samsung-a55-a15');
+
+    const evalRes = await svc.evaluateDeviceCompatibility(sales, {
+      organizationId: orgId,
+      entryId: compat.entryId,
+      report: {
+        manufacturer: 'Samsung',
+        brand: 'samsung',
+        normalizedManufacturer: 'SAMSUNG',
+        model: 'SM-A556E',
+        sdkInt: 35,
+        androidRelease: '15',
+        firmwareVersion: 'A556EXXU1AYB1',
+        supportsDeviceAdminFeature: true,
+        supportsManagedUsersFeature: false,
+        supportsOfficialDeviceLockApi: false,
+        deviceLockServicePresent: false,
+        officialFinancingAuthorized: false,
+        oemProviderAuthorized: false,
+        appVersion: '1.0.0',
+        isOnline: true,
+      },
+      allowSimulatedProvider: true,
+      isOrdinaryManagedTestDevice: false,
+    });
+    assert.equal(evalRes.allowedForAuthorizedFinancing, false);
+
+    // Verify new KYC document types & strict MIME allowlist
+    const guarDoc = await svc.registerCustomerDocument(sales, {
+      organizationId: orgId,
+      customerId,
+      documentType: 'GUARANTOR_KYC',
+      storagePath: `organizations/${orgId}/customers/${customerId}/guarantor_kyc/g_id.pdf`,
+      contentType: 'application/pdf',
+    });
+    assert.ok(guarDoc.docId);
+
+    const consentDoc = await svc.registerCustomerDocument(sales, {
+      organizationId: orgId,
+      customerId,
+      documentType: 'CONSENT_EVIDENCE',
+      storagePath: `organizations/${orgId}/customers/${customerId}/consent_evidence/signed_kfs.pdf`,
+      contentType: 'application/pdf',
+    });
+    assert.ok(consentDoc.docId);
+
+    await assert.rejects(
+      svc.registerCustomerDocument(sales, {
+        organizationId: orgId,
+        customerId,
+        documentType: 'KYC_ID',
+        storagePath: `organizations/${orgId}/customers/${customerId}/kyc/payload.exe`,
+        contentType: 'application/x-msdownload',
+      }),
+      /Unsupported document content type/i
+    );
+  });
+});
+
+

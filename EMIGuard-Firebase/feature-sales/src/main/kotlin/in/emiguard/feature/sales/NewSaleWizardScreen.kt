@@ -66,8 +66,8 @@ fun NewSaleWizardScreen(
     var selectedCustomer by remember { mutableStateOf(customers.firstOrNull()) }
     var selectedDevice by remember { mutableStateOf(devices.firstOrNull { it.status == DeviceStatus.AVAILABLE }) }
     val catalogPricePaise = selectedDevice?.let { productPricesById[it.productId] }
-    var priceRupees by remember(catalogPricePaise) {
-        mutableStateOf(((catalogPricePaise ?: 20000_00L) / 100L).toString())
+    val priceDisplay = remember(catalogPricePaise) {
+        catalogPricePaise?.let { InrFormatter.formatPaise(it) } ?: "Unavailable — refresh catalog"
     }
     var downPaymentRupees by remember { mutableStateOf("5000") }
     var annualRatePercent by remember { mutableStateOf("12") }
@@ -78,8 +78,8 @@ fun NewSaleWizardScreen(
     var kfsAccepted by remember { mutableStateOf(false) }
     val idempotencyKey = remember { "sale_${UUID.randomUUID().toString().replace("-", "").take(16)}" }
 
-    val preview = remember(priceRupees, downPaymentRupees, annualRatePercent, tenureMonths, method, catalogPricePaise) {
-        val price = catalogPricePaise ?: ((priceRupees.toLongOrNull() ?: 0L) * 100L)
+    val preview = remember(catalogPricePaise, downPaymentRupees, annualRatePercent, tenureMonths, method) {
+        val price = catalogPricePaise ?: return@remember null
         val down = (downPaymentRupees.toLongOrNull() ?: -1L) * 100L
         val rateBps = ((annualRatePercent.toDoubleOrNull() ?: -1.0) * 100.0).toInt()
         val tenure = tenureMonths.toIntOrNull() ?: 0
@@ -105,9 +105,9 @@ fun NewSaleWizardScreen(
 
     val canAdvance = when (step) {
         1 -> selectedCustomer != null
-        2 -> selectedDevice != null
+        2 -> selectedDevice != null && catalogPricePaise != null && catalogPricePaise > 0L
         3 -> preview != null
-        else -> selectedCustomer != null && selectedDevice != null && agreementNumber.isNotBlank() && consentAccepted && kfsAccepted
+        else -> selectedCustomer != null && selectedDevice != null && catalogPricePaise != null && agreementNumber.isNotBlank() && consentAccepted && kfsAccepted
     }
 
     Column(
@@ -171,9 +171,22 @@ fun NewSaleWizardScreen(
                     ) {
                         Column(modifier = Modifier.padding(EmiGuardSpacing.Md)) {
                             Text(dev.productId, style = MaterialTheme.typography.titleMedium)
-                            Text("IMEI: ${dev.imei1 ?: dev.serialNumber ?: "—"}", style = MaterialTheme.typography.bodyMedium)
+                            val devPrice = productPricesById[dev.productId]
+                            Text(
+                                "IMEI: ${dev.imei1 ?: dev.serialNumber ?: "—"} • ${devPrice?.let { InrFormatter.formatPaise(it) } ?: "Catalog price missing"}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (devPrice != null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                            )
                         }
                     }
+                }
+                if (selectedDevice != null && catalogPricePaise == null) {
+                    Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                    Text(
+                        "Cannot proceed: authoritative catalog selling price is missing for ${selectedDevice?.productId}. Refresh stock & catalog first.",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             }
             3 -> {
@@ -186,12 +199,11 @@ fun NewSaleWizardScreen(
                 }
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
                 OutlinedTextField(
-                    value = priceRupees,
-                    onValueChange = { if (catalogPricePaise == null) priceRupees = it.filter { ch -> ch.isDigit() } },
-                    readOnly = catalogPricePaise != null,
-                    label = {
-                        Text(if (catalogPricePaise != null) "Product Price (₹) — Locked to Catalog" else "Estimate Price (₹) — Server Enforces Catalog Price")
-                    },
+                    value = priceDisplay,
+                    onValueChange = {},
+                    readOnly = true,
+                    enabled = false,
+                    label = { Text("Authoritative Product Price (Locked to Catalog)") },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))

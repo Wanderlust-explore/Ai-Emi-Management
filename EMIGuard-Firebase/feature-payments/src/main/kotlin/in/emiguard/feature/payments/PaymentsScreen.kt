@@ -48,7 +48,9 @@ fun PaymentsHistoryScreen(
     onReversePayment: ((paymentId: String, reason: String) -> Unit)? = null,
     agreements: List<Agreement> = emptyList(),
     onReversePaymentWithKey: ((paymentId: String, reason: String, idempotencyKey: String) -> Unit)? = null,
-    onDownloadReceipt: ((PaymentRecord) -> Unit)? = null
+    onDownloadReceipt: ((PaymentRecord) -> Unit)? = null,
+    hasMorePayments: Boolean = false,
+    onLoadMore: (() -> Unit)? = null
 ) {
     var showCollectDialog by remember { mutableStateOf(false) }
     var reverseTarget by remember { mutableStateOf<PaymentRecord?>(null) }
@@ -118,6 +120,16 @@ fun PaymentsHistoryScreen(
                         }
                     }
                 }
+                if (hasMorePayments && onLoadMore != null) {
+                    item {
+                        OutlinedButton(
+                            onClick = onLoadMore,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = EmiGuardSpacing.Sm)
+                        ) {
+                            Text("Load More Payments")
+                        }
+                    }
+                }
             }
         }
     }
@@ -182,7 +194,7 @@ fun PaymentsHistoryScreen(
                     }
                     OutlinedTextField(value = ref, onValueChange = { ref = it }, label = { Text("Reference / Receipt Note") }, singleLine = true)
                     Text(
-                        "Online UPI payments require backend provider verification before being marked VERIFIED.",
+                        "Manual Verification Mode: Cash and bank entries are verified by authorized staff only. Automated UPI gateway confirmation is pending external provider integration.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

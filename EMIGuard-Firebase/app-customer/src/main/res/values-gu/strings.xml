@@ -9,4 +9,18 @@
     <string name="total_paid">કુલ ચુકવણી</string>
     <string name="next_installment">આગળનો હપ્તો</string>
     <string name="sign_out_wipe">લૉગઆઉટ કરો અને કૅશ સાફ કરો</string>
+    <string name="customer_subtitle">શિવમ ઇલેક્ટ્રોનિક્સ • ગ્રાહક EMI ખાતું</string>
+    <string name="no_agreement_title">કોઈ લિંક કરેલો EMI કરાર નથી</string>
+    <string name="no_agreement_desc">તમારો લાઇવ કરાર સુરક્ષિત રીતે જોવા માટે દુકાનના આમંત્રણ કોડ અથવા QR નો ઉપયોગ કરો.</string>
+    <string name="download_statement_pdf">ખાતાની વિગત ડાઉનલોડ કરો (PDF)</string>
+    <string name="simulated_mode_notice">ફાઇનાન્સિંગ પ્રોવાઇડર સ્થિતિ મોડ: SIMULATED_ONLY. વાસ્તવિક OS પ્રતિબંધો બંધ છે.</string>
+    <string name="no_installments_title">હજી સુધી કોઈ હપ્તા નથી</string>
+    <string name="no_installments_desc">લિંક થયા પછી તમારું સંપૂર્ણ EMI શેડ્યૂલ અહીં દેખાશે.</string>
+    <string name="installment_label">હપ્તો #%1$d</string>
+    <string name="due_date_label">ચુકવણી તારીખ: %1$s</string>
+    <string name="profile_preferences">પ્રોફાઇલ અને પસંદગીઓ</string>
+    <string name="linked_shops">લિંક કરેલી દુકાનો</string>
+    <string name="language_label">ભાષા</string>
+    <string name="theme_label">થીમ</string>
+    <string name="contact_store_support">સ્ટોર સપોર્ટનો સંપર્ક કરો</string>
 </resources>

@@ -9,4 +9,18 @@
     <string name="total_paid">Total Paid</string>
     <string name="next_installment">Next Installment</string>
     <string name="sign_out_wipe">Sign Out &amp; Clear Device Cache</string>
+    <string name="customer_subtitle">Shivam Electronics • Customer EMI Account</string>
+    <string name="no_agreement_title">No linked EMI agreement</string>
+    <string name="no_agreement_desc">Use your shop invitation code or QR to securely view your live agreement.</string>
+    <string name="download_statement_pdf">Download Account Statement (PDF)</string>
+    <string name="simulated_mode_notice">Financing provider status mode: SIMULATED_ONLY. Real OS restrictions are disabled.</string>
+    <string name="no_installments_title">No installments yet</string>
+    <string name="no_installments_desc">Your full EMI schedule appears here once linked.</string>
+    <string name="installment_label">Installment #%1$d</string>
+    <string name="due_date_label">Due: %1$s</string>
+    <string name="profile_preferences">Profile &amp; Preferences</string>
+    <string name="linked_shops">Linked Shops</string>
+    <string name="language_label">Language</string>
+    <string name="theme_label">Theme</string>
+    <string name="contact_store_support">Contact store support</string>
 </resources>

@@ -9,4 +9,18 @@
     <string name="total_paid">कुल भुगतान</string>
     <string name="next_installment">अगली किस्त</string>
     <string name="sign_out_wipe">लॉगआउट करें और कैश साफ़ करें</string>
+    <string name="customer_subtitle">शिवम इलेक्ट्रॉनिक्स • ग्राहक ईएमआई खाता</string>
+    <string name="no_agreement_title">कोई लिंक किया गया ईएमआई अनुबंध नहीं</string>
+    <string name="no_agreement_desc">अपना लाइव अनुबंध सुरक्षित रूप से देखने के लिए दुकान के आमंत्रण कोड या QR का उपयोग करें।</string>
+    <string name="download_statement_pdf">खाता विवरण डाउनलोड करें (PDF)</string>
+    <string name="simulated_mode_notice">फाइनेंसिंग प्रदाता स्थिति मोड: SIMULATED_ONLY. वास्तविक OS प्रतिबंध बंद हैं।</string>
+    <string name="no_installments_title">अभी कोई किस्त नहीं</string>
+    <string name="no_installments_desc">लिंक होने के बाद आपकी पूरी ईएमआई अनुसूची यहाँ दिखाई देगी।</string>
+    <string name="installment_label">किस्त #%1$d</string>
+    <string name="due_date_label">देय तिथि: %1$s</string>
+    <string name="profile_preferences">प्रोफ़ाइल और प्राथमिकताएँ</string>
+    <string name="linked_shops">लिंक की गई दुकानें</string>
+    <string name="language_label">भाषा</string>
+    <string name="theme_label">थीम</string>
+    <string name="contact_store_support">स्टोर सहायता से संपर्क करें</string>
 </resources>

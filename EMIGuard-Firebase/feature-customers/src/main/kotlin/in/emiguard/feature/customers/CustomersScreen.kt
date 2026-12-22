@@ -1,6 +1,17 @@
 package `in`.emiguard.feature.customers
 
+import android.graphics.Bitmap
+import android.graphics.Paint
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -10,11 +21,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.Draw
 import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -23,6 +37,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -31,11 +46,21 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import `in`.emiguard.core.common.InrFormatter
 import `in`.emiguard.core.designsystem.components.AgreementStatusChip
@@ -43,10 +68,12 @@ import `in`.emiguard.core.designsystem.components.EmptyStateView
 import `in`.emiguard.core.designsystem.components.StatusChip
 import `in`.emiguard.core.designsystem.theme.EmiGuardColors
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
+import `in`.emiguard.core.firebase.PrivateUploadState
 import `in`.emiguard.core.model.Agreement
 import `in`.emiguard.core.model.Customer
 import `in`.emiguard.core.model.CustomerDocumentRecord
 import `in`.emiguard.core.model.Guarantor
+import java.io.ByteArrayOutputStream
 
 @Composable
 fun CustomersListScreen(
@@ -183,6 +210,20 @@ fun CustomersListScreen(
     }
 }
 
+private data class UploadCategory(
+    val label: String,
+    val docKind: String,
+    val folder: String,
+    val mimeTypes: Array<String>
+)
+
+private val kycUploadCategories = listOf(
+    UploadCategory("Profile Photo", "CUSTOMER_PHOTO", "profile", arrayOf("image/jpeg", "image/png", "image/webp")),
+    UploadCategory("ID Document", "KYC_ID", "kyc", arrayOf("image/jpeg", "image/png", "image/webp", "application/pdf")),
+    UploadCategory("Guarantor KYC", "GUARANTOR_KYC", "guarantor_kyc", arrayOf("image/jpeg", "image/png", "image/webp", "application/pdf")),
+    UploadCategory("Consent Evidence", "CONSENT_EVIDENCE", "consent_evidence", arrayOf("image/jpeg", "image/png", "image/webp", "application/pdf"))
+)
+
 @Composable
 fun CustomerDetailScreen(
     customer: Customer,
@@ -192,10 +233,38 @@ fun CustomerDetailScreen(
     onBack: () -> Unit,
     onSelectAgreement: (Agreement) -> Unit,
     onAddGuarantor: (fullName: String, phone: String, relationship: String, consentCaptured: Boolean) -> Unit,
-    onRegisterDocument: (kind: String, fileName: String, storagePath: String) -> Unit
+    onRegisterDocument: (kind: String, fileName: String, storagePath: String) -> Unit,
+    uploadState: PrivateUploadState = PrivateUploadState.Idle,
+    onUploadDocumentUri: ((docKind: String, folder: String, fileName: String, mimeType: String, sizeBytes: Long, uri: Uri) -> Unit)? = null,
+    onUploadSignatureBytes: ((fileName: String, pngBytes: ByteArray) -> Unit)? = null,
+    onCancelUpload: (() -> Unit)? = null,
+    onRetryUpload: (() -> Unit)? = null
 ) {
+    val context = LocalContext.current
     var showGuarantorDialog by remember { mutableStateOf(false) }
     var showDocumentDialog by remember { mutableStateOf(false) }
+    var showSignaturePad by remember { mutableStateOf(false) }
+    var pendingCategory by remember { mutableStateOf<UploadCategory?>(null) }
+
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val cat = pendingCategory ?: return@rememberLauncherForActivityResult
+        if (uri == null) return@rememberLauncherForActivityResult
+        val resolver = context.contentResolver
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        var fileName = "${cat.folder}_${System.currentTimeMillis()}.bin"
+        var sizeBytes = 0L
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (nameIdx >= 0 && !c.isNull(nameIdx)) fileName = c.getString(nameIdx)
+                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) sizeBytes = c.getLong(sizeIdx)
+            }
+        }
+        onUploadDocumentUri?.invoke(cat.docKind, cat.folder, fileName, mime, sizeBytes, uri)
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -249,9 +318,7 @@ fun CustomerDetailScreen(
             }
         }
 
-        item {
-            Text("Agreements", style = MaterialTheme.typography.titleMedium)
-        }
+        item { Text("Agreements", style = MaterialTheme.typography.titleMedium) }
         if (agreements.isEmpty()) {
             item {
                 Text("No agreements linked to this customer yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -328,13 +395,99 @@ fun CustomerDetailScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("KYC & Documents", style = MaterialTheme.typography.titleMedium)
-                TextButton(onClick = { showDocumentDialog = true }) { Text("Register Metadata") }
+                Text("KYC & Consent Uploads", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = { showDocumentDialog = true }) { Text("Manual Path") }
+            }
+            if (onUploadDocumentUri != null || onUploadSignatureBytes != null) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        kycUploadCategories.take(2).forEach { cat ->
+                            OutlinedButton(
+                                onClick = {
+                                    pendingCategory = cat
+                                    openDocLauncher.launch(cat.mimeTypes)
+                                },
+                                enabled = onUploadDocumentUri != null && uploadState !is PrivateUploadState.Uploading,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.UploadFile, contentDescription = null)
+                                Spacer(modifier = Modifier.padding(2.dp))
+                                Text(cat.label, maxLines = 1)
+                            }
+                        }
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        kycUploadCategories.drop(2).forEach { cat ->
+                            OutlinedButton(
+                                onClick = {
+                                    pendingCategory = cat
+                                    openDocLauncher.launch(cat.mimeTypes)
+                                },
+                                enabled = onUploadDocumentUri != null && uploadState !is PrivateUploadState.Uploading,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.UploadFile, contentDescription = null)
+                                Spacer(modifier = Modifier.padding(2.dp))
+                                Text(cat.label, maxLines = 1)
+                            }
+                        }
+                    }
+                    if (onUploadSignatureBytes != null) {
+                        Button(
+                            onClick = { showSignaturePad = true },
+                            enabled = uploadState !is PrivateUploadState.Uploading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Outlined.Draw, contentDescription = null)
+                            Spacer(modifier = Modifier.padding(4.dp))
+                            Text("Capture Customer Consent Signature")
+                        }
+                    }
+                }
+            }
+
+            when (uploadState) {
+                is PrivateUploadState.Uploading -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                    ) {
+                        Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("Uploading ${uploadState.fileName} (${(uploadState.progressFraction * 100).toInt()}%)", style = MaterialTheme.typography.labelLarge)
+                            LinearProgressIndicator(progress = { uploadState.progressFraction }, modifier = Modifier.fillMaxWidth())
+                            if (onCancelUpload != null) {
+                                TextButton(onClick = onCancelUpload) { Text("Cancel Upload") }
+                            }
+                        }
+                    }
+                }
+                is PrivateUploadState.Failed -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                    ) {
+                        Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Upload failed: ${uploadState.fileName}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onErrorContainer)
+                            Text(uploadState.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                            if (onRetryUpload != null) {
+                                TextButton(onClick = onRetryUpload) { Text("Retry Upload") }
+                            }
+                        }
+                    }
+                }
+                is PrivateUploadState.Cancelled -> {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Upload cancelled: ${uploadState.fileName}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                else -> Unit
             }
         }
+
         if (documents.isEmpty()) {
             item {
-                Text("No KYC documents registered yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("No private KYC documents uploaded yet.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             items(documents, key = { it.documentId }) { doc ->
@@ -393,7 +546,7 @@ fun CustomerDetailScreen(
     }
 
     if (showDocumentDialog) {
-        var docKind by remember { mutableStateOf("ID_PROOF") }
+        var docKind by remember { mutableStateOf("KYC_ID") }
         var fileName by remember { mutableStateOf("kyc_document.pdf") }
         val suggestedPath = "organizations/${customer.organizationId}/customers/${customer.customerId}/kyc/${fileName.trim()}"
         AlertDialog(
@@ -425,5 +578,125 @@ fun CustomerDetailScreen(
             dismissButton = { TextButton(onClick = { showDocumentDialog = false }) { Text("Cancel") } }
         )
     }
+
+    if (showSignaturePad && onUploadSignatureBytes != null) {
+        SignaturePadDialog(
+            onDismiss = { showSignaturePad = false },
+            onSavePng = { pngBytes ->
+                onUploadSignatureBytes("signature_${System.currentTimeMillis()}.png", pngBytes)
+                showSignaturePad = false
+            }
+        )
+    }
 }
 
+@Composable
+private fun SignaturePadDialog(
+    onDismiss: () -> Unit,
+    onSavePng: (ByteArray) -> Unit
+) {
+    val strokes = remember { mutableStateListOf<List<Offset>>() }
+    var currentStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    val canvasWidth = 600
+    val canvasHeight = 260
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Customer Consent Signature") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Ask the customer to sign below to record consent evidence securely in private Storage.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .pointerInput(Unit) {
+                            detectDragGestures(
+                                onDragStart = { offset -> currentStroke = listOf(offset) },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    currentStroke = currentStroke + change.position
+                                },
+                                onDragEnd = {
+                                    if (currentStroke.size > 1) strokes.add(currentStroke)
+                                    currentStroke = emptyList()
+                                }
+                            )
+                        }
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val drawStroke: (List<Offset>) -> Unit = { pts ->
+                            if (pts.size > 1) {
+                                val path = Path().apply {
+                                    moveTo(pts.first().x, pts.first().y)
+                                    pts.drop(1).forEach { lineTo(it.x, it.y) }
+                                }
+                                drawPath(
+                                    path = path,
+                                    color = Color.Black,
+                                    style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                                )
+                            }
+                        }
+                        strokes.forEach(drawStroke)
+                        drawStroke(currentStroke)
+                    }
+                }
+                TextButton(onClick = {
+                    strokes.clear()
+                    currentStroke = emptyList()
+                }) { Text("Clear Pad") }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = strokes.isNotEmpty(),
+                onClick = {
+                    val bitmap = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+                    val androidCanvas = android.graphics.Canvas(bitmap)
+                    androidCanvas.drawColor(android.graphics.Color.WHITE)
+                    val paint = Paint().apply {
+                        color = android.graphics.Color.BLACK
+                        strokeWidth = 6f
+                        style = Paint.Style.STROKE
+                        strokeCap = Paint.Cap.ROUND
+                        strokeJoin = Paint.Join.ROUND
+                        isAntiAlias = true
+                    }
+                    // Normalize drawn points roughly to the exported bitmap bounds
+                    val allPoints = strokes.flatten()
+                    val maxX = (allPoints.maxOfOrNull { it.x } ?: 1f).coerceAtLeast(1f)
+                    val maxY = (allPoints.maxOfOrNull { it.y } ?: 1f).coerceAtLeast(1f)
+                    val scaleX = (canvasWidth - 40f) / maxX
+                    val scaleY = (canvasHeight - 40f) / maxY
+                    val scale = minOf(scaleX, scaleY, 2f)
+                    strokes.forEach { pts ->
+                        for (i in 1 until pts.size) {
+                            val a = pts[i - 1]
+                            val b = pts[i]
+                            androidCanvas.drawLine(
+                                20f + a.x * scale,
+                                20f + a.y * scale,
+                                20f + b.x * scale,
+                                20f + b.y * scale,
+                                paint
+                            )
+                        }
+                    }
+                    val out = ByteArrayOutputStream()
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    bitmap.recycle()
+                    onSavePng(out.toByteArray())
+                }
+            ) { Text("Save Signature") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}

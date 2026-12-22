@@ -404,7 +404,7 @@ class CustomerMainActivity : ComponentActivity() {
                 if (!authState.isSignedIn || !authState.pendingInviteCode.isNullOrBlank()) {
                     SignInScreen(
                         appTitle = "EMIGuard",
-                        subtitle = "Shivam Electronics • Customer EMI Account",
+                        subtitle = stringResource(R.string.customer_subtitle),
                         uiState = authState,
                         showCustomerOnboarding = true,
                         onEmailSignIn = { e, p -> authVm.signInWithEmail(e, p, requireStaffRole = false) },
@@ -454,7 +454,7 @@ class CustomerMainActivity : ComponentActivity() {
                                     )
                                     CustomerTab.SUPPORT -> SupportAndDisputeScreen(
                                         shopName = uiState.orgId.replace('-', ' ').replaceFirstChar { it.uppercase() },
-                                        supportPhone = "Contact store support",
+                                        supportPhone = stringResource(R.string.contact_store_support),
                                         supportEmail = "support@shivamelectronics.in",
                                         onSubmitDispute = vm::submitDispute
                                     )
@@ -537,8 +537,8 @@ private fun CustomerHomeContent(
     val primary = agreements.firstOrNull()
     if (primary == null) {
         EmptyStateView(
-            title = "No linked EMI agreement",
-            description = "Use your shop invitation code or QR to securely view your live agreement."
+            title = stringResource(R.string.no_agreement_title),
+            description = stringResource(R.string.no_agreement_desc)
         )
         return
     }
@@ -579,10 +579,10 @@ private fun CustomerHomeContent(
             OutlinedButton(
                 onClick = { onRequestStatement(primary.agreementId) },
                 modifier = Modifier.fillMaxWidth()
-            ) { Text("Download Account Statement (PDF)") }
+            ) { Text(stringResource(R.string.download_statement_pdf)) }
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
             Text(
-                "Financing provider status mode: SIMULATED_ONLY. Real OS restrictions are disabled (${DeviceRestrictionPolicy.REAL_RESTRICTIONS_ENABLED}).",
+                "${stringResource(R.string.simulated_mode_notice)} (${DeviceRestrictionPolicy.REAL_RESTRICTIONS_ENABLED})",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -593,7 +593,10 @@ private fun CustomerHomeContent(
 @Composable
 private fun CustomerInstallmentsContent(installments: List<Installment>) {
     if (installments.isEmpty()) {
-        EmptyStateView(title = "No installments yet", description = "Your full EMI schedule appears here once linked.")
+        EmptyStateView(
+            title = stringResource(R.string.no_installments_title),
+            description = stringResource(R.string.no_installments_desc)
+        )
         return
     }
     LazyColumn(
@@ -611,8 +614,8 @@ private fun CustomerInstallmentsContent(installments: List<Installment>) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        Text("Installment #${inst.installmentNumber}", style = MaterialTheme.typography.titleMedium)
-                        Text("Due: ${inst.dueDate}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(stringResource(R.string.installment_label, inst.installmentNumber), style = MaterialTheme.typography.titleMedium)
+                        Text(stringResource(R.string.due_date_label, inst.dueDate), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     Column(horizontalAlignment = Alignment.End) {
                         Text(InrFormatter.formatPaise(inst.amountDuePaise), style = MaterialTheme.typography.titleMedium)
@@ -646,11 +649,11 @@ private fun CustomerProfileContent(
             .padding(EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Md)
     ) {
-        Text("Profile & Preferences", style = MaterialTheme.typography.headlineMedium)
+        Text(stringResource(R.string.profile_preferences), style = MaterialTheme.typography.headlineMedium)
         if (linkedTenants.size > 1) {
             Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
                 Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Linked Shops", style = MaterialTheme.typography.titleMedium)
+                    Text(stringResource(R.string.linked_shops), style = MaterialTheme.typography.titleMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         linkedTenants.forEach { t ->
                             FilterChip(
@@ -665,14 +668,14 @@ private fun CustomerProfileContent(
         }
         Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
             Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Language", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.language_label), style = MaterialTheme.typography.titleMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AppLanguage.entries.forEach { lang ->
                         FilterChip(selected = language == lang, onClick = { onLanguageChange(lang) }, label = { Text(lang.displayLabel) })
                     }
                 }
                 Spacer(modifier = Modifier.height(4.dp))
-                Text("Theme", style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.theme_label), style = MaterialTheme.typography.titleMedium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     ThemeMode.entries.forEach { mode ->
                         FilterChip(selected = themeMode == mode, onClick = { onThemeChange(mode) }, label = { Text(mode.name) })

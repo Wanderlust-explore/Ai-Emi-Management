@@ -40,13 +40,19 @@ service firebase.storage {
         && request.resource.contentType.matches('image/(jpeg|png|webp)');
     }
 
-    // Customer KYC & Signatures (never readable by other customers)
+    function isAllowedKycDocument() {
+      return request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('(image/(jpeg|png|webp)|application/pdf)');
+    }
+
+    // Customer KYC, Guarantor KYC, Signatures & Consent Evidence (never readable by other customers)
     match /organizations/{orgId}/customers/{customerId}/{folder}/{fileName} {
-      allow read: if folder in ['profile', 'kyc', 'signatures']
+      allow read: if folder in ['profile', 'kyc', 'guarantor_kyc', 'signatures', 'consent_evidence']
         && (isActiveStaff(orgId) || (folder == 'profile' && isCustomerOwner(orgId, customerId)));
-      allow write: if folder in ['profile', 'kyc', 'signatures']
-        && isActiveStaff(orgId)
-        && isAllowedImage();
+      allow write: if isActiveStaff(orgId) && (
+        (folder in ['profile', 'signatures'] && isAllowedImage()) ||
+        (folder in ['kyc', 'guarantor_kyc', 'consent_evidence'] && isAllowedKycDocument())
+      );
     }
 
     // Product catalog images

@@ -1,5 +1,6 @@
 package `in`.emiguard.admin
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -78,6 +79,8 @@ import `in`.emiguard.core.designsystem.components.QrCodeBitmapView
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
 import `in`.emiguard.core.designsystem.theme.EmiGuardTheme
 import `in`.emiguard.core.firebase.EmiGuardFirebaseGateway
+import `in`.emiguard.core.firebase.PrivateUploadHandle
+import `in`.emiguard.core.firebase.PrivateUploadState
 import `in`.emiguard.core.model.Agreement
 import `in`.emiguard.core.model.AgreementStatus
 import `in`.emiguard.core.model.AuditLogEntry
@@ -97,6 +100,7 @@ import `in`.emiguard.core.model.Installment
 import `in`.emiguard.core.model.PaymentMethod
 import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.PaymentStatus
+import `in`.emiguard.core.model.Product
 import `in`.emiguard.core.model.StaffMembership
 import `in`.emiguard.core.model.StaffRole
 import `in`.emiguard.core.model.ThemeMode
@@ -141,9 +145,12 @@ data class AdminDashboardState(
     val orgId: String = "shivam-electronics",
     val branchId: String = "shivam-electronics-main",
     val customers: List<Customer> = emptyList(),
+    val products: List<Product> = emptyList(),
     val devices: List<DeviceItem> = emptyList(),
     val agreements: List<Agreement> = emptyList(),
     val payments: List<PaymentRecord> = emptyList(),
+    val paymentsLimit: Long = 50L,
+    val hasMorePayments: Boolean = false,
     val auditLogs: List<AuditLogEntry> = emptyList(),
     val dailySummaries: List<DailyCollectionSummary> = emptyList(),
     val branches: List<Branch> = emptyList(),
@@ -154,6 +161,7 @@ data class AdminDashboardState(
     val selectedCustomer: Customer? = null,
     val selectedCustomerGuarantors: List<Guarantor> = emptyList(),
     val selectedCustomerDocuments: List<CustomerDocumentRecord> = emptyList(),
+    val uploadState: PrivateUploadState = PrivateUploadState.Idle,
     val selectedAgreement: Agreement? = null,
     val selectedInstallments: List<Installment> = emptyList(),
     val inviteResult: CustomerInvitationResult? = null,
@@ -197,11 +205,13 @@ class AdminMainViewModel @Inject constructor(
 ) : ViewModel() {
     private val _state = MutableStateFlow(AdminDashboardState())
     val state: StateFlow<AdminDashboardState> = _state.asStateFlow()
+    private var activeUploadHandle: PrivateUploadHandle? = null
+    private var lastUploadRetryAction: (() -> Unit)? = null
 
     fun setActiveTenant(orgId: String, branchId: String? = null) {
         val cleanOrg = orgId.trim().lowercase().ifBlank { return }
         val cleanBranch = branchId?.trim()?.ifBlank { null } ?: "$cleanOrg-main"
-        _state.update { it.copy(orgId = cleanOrg, branchId = cleanBranch, selectedCustomer = null, selectedAgreement = null) }
+        _state.update { it.copy(orgId = cleanOrg, branchId = cleanBranch, selectedCustomer = null, selectedAgreement = null, paymentsLimit = 50L) }
         viewModelScope.launch { prefs.setActiveTenant(cleanOrg, cleanBranch) }
         refreshAll()
     }
@@ -217,12 +227,14 @@ class AdminMainViewModel @Inject constructor(
 
     fun refreshAll() {
         val orgId = _state.value.orgId
+        val payLimit = _state.value.paymentsLimit
         runLocalCompatibilityCheck()
         viewModelScope.launch {
             val cust = (gateway.listCustomers(orgId) as? AppResult.Success)?.data ?: emptyList()
+            val prods = (gateway.listProducts(orgId) as? AppResult.Success)?.data ?: emptyList()
             val devs = (gateway.listDevices(orgId) as? AppResult.Success)?.data ?: emptyList()
             val agrs = (gateway.listAgreements(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val pays = (gateway.listPayments(orgId) as? AppResult.Success)?.data ?: emptyList()
+            val pays = (gateway.listPayments(orgId, limitCount = payLimit) as? AppResult.Success)?.data ?: emptyList()
             val logs = (gateway.listAuditLogs(orgId) as? AppResult.Success)?.data ?: emptyList()
             val summaries = (gateway.listDailyCollectionSummaries(orgId) as? AppResult.Success)?.data ?: emptyList()
             val branches = (gateway.listBranches(orgId) as? AppResult.Success)?.data ?: emptyList()
@@ -235,9 +247,11 @@ class AdminMainViewModel @Inject constructor(
             _state.update {
                 it.copy(
                     customers = cust,
+                    products = prods,
                     devices = devs,
                     agreements = agrs,
                     payments = pays,
+                    hasMorePayments = pays.size.toLong() >= payLimit,
                     auditLogs = logs,
                     dailySummaries = summaries,
                     branches = branches,
@@ -247,6 +261,12 @@ class AdminMainViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    fun loadMorePayments() {
+        val nextLimit = (_state.value.paymentsLimit + 50L).coerceAtMost(500L)
+        _state.update { it.copy(paymentsLimit = nextLimit) }
+        refreshAll()
     }
 
     fun selectCustomer(customer: Customer?) {
@@ -284,7 +304,7 @@ class AdminMainViewModel @Inject constructor(
         }
     }
 
-    fun registerCustomerDocument(kind: String, fileName: String, storagePath: String) {
+    fun registerCustomerDocument(kind: String, fileName: String, storagePath: String, mimeType: String = "application/pdf") {
         val customer = _state.value.selectedCustomer ?: return
         viewModelScope.launch {
             val res = gateway.callRegisterCustomerDocument(
@@ -292,13 +312,80 @@ class AdminMainViewModel @Inject constructor(
                 customerId = customer.customerId,
                 kind = kind,
                 fileName = fileName,
-                storagePath = storagePath
+                storagePath = storagePath,
+                mimeType = mimeType
             )
             _state.update {
-                it.copy(statusMessage = if (res is AppResult.Success) "Document metadata registered." else (res as AppResult.Error).message)
+                it.copy(
+                    statusMessage = if (res is AppResult.Success) "Document uploaded & registered privately." else (res as AppResult.Error).message
+                )
             }
             if (res is AppResult.Success) selectCustomer(customer)
         }
+    }
+
+    fun uploadCustomerDocumentUri(
+        docKind: String,
+        folder: String,
+        fileName: String,
+        mimeType: String,
+        sizeBytes: Long,
+        uri: Uri
+    ) {
+        val customer = _state.value.selectedCustomer ?: return
+        lastUploadRetryAction = {
+            uploadCustomerDocumentUri(docKind, folder, fileName, mimeType, sizeBytes, uri)
+        }
+        activeUploadHandle = gateway.uploadPrivateCustomerFile(
+            orgId = _state.value.orgId,
+            customerId = customer.customerId,
+            folder = folder,
+            fileName = fileName,
+            contentType = mimeType,
+            fileSizeBytes = sizeBytes,
+            sourceUri = uri,
+            onStateChange = { newState ->
+                _state.update { it.copy(uploadState = newState) }
+                if (newState is PrivateUploadState.Completed) {
+                    activeUploadHandle = null
+                    registerCustomerDocument(docKind, newState.fileName, newState.storagePath, newState.contentType)
+                } else if (newState is PrivateUploadState.Failed || newState is PrivateUploadState.Cancelled) {
+                    activeUploadHandle = null
+                }
+            }
+        )
+    }
+
+    fun uploadCustomerSignatureBytes(fileName: String, pngBytes: ByteArray) {
+        val customer = _state.value.selectedCustomer ?: return
+        lastUploadRetryAction = { uploadCustomerSignatureBytes(fileName, pngBytes) }
+        activeUploadHandle = gateway.uploadPrivateCustomerFile(
+            orgId = _state.value.orgId,
+            customerId = customer.customerId,
+            folder = "signatures",
+            fileName = fileName,
+            contentType = "image/png",
+            fileSizeBytes = pngBytes.size.toLong(),
+            sourceBytes = pngBytes,
+            onStateChange = { newState ->
+                _state.update { it.copy(uploadState = newState) }
+                if (newState is PrivateUploadState.Completed) {
+                    activeUploadHandle = null
+                    registerCustomerDocument("SIGNATURE", newState.fileName, newState.storagePath, "image/png")
+                } else if (newState is PrivateUploadState.Failed || newState is PrivateUploadState.Cancelled) {
+                    activeUploadHandle = null
+                }
+            }
+        )
+    }
+
+    fun cancelCustomerUpload() {
+        activeUploadHandle?.cancel()
+        activeUploadHandle = null
+    }
+
+    fun retryCustomerUpload() {
+        lastUploadRetryAction?.invoke()
     }
 
     fun selectAgreement(agreement: Agreement?) {
@@ -646,7 +733,8 @@ private fun AdminShell(
                     NewSaleWizardScreen(
                         customers = uiState.customers,
                         devices = uiState.devices,
-                        onSubmitSale = adminVm::createSale
+                        onSubmitSale = adminVm::createSale,
+                        productPricesById = uiState.products.associate { it.productId to it.sellingPricePaise }
                     )
                 } else if (uiState.selectedAgreement != null) {
                     AgreementDetailScreen(
@@ -673,7 +761,12 @@ private fun AdminShell(
                             adminVm.selectAgreement(agr)
                         },
                         onAddGuarantor = adminVm::addGuarantor,
-                        onRegisterDocument = adminVm::registerCustomerDocument
+                        onRegisterDocument = { kind, fileName, path -> adminVm.registerCustomerDocument(kind, fileName, path) },
+                        uploadState = uiState.uploadState,
+                        onUploadDocumentUri = adminVm::uploadCustomerDocumentUri,
+                        onUploadSignatureBytes = adminVm::uploadCustomerSignatureBytes,
+                        onCancelUpload = adminVm::cancelCustomerUpload,
+                        onRetryUpload = adminVm::retryCustomerUpload
                     )
                 } else {
                     when (activeTab) {
@@ -706,7 +799,9 @@ private fun AdminShell(
                             onReversePayment = adminVm::reversePayment,
                             agreements = uiState.agreements,
                             onReversePaymentWithKey = adminVm::reversePaymentWithKey,
-                            onDownloadReceipt = adminVm::generateReceiptPdf
+                            onDownloadReceipt = adminVm::generateReceiptPdf,
+                            hasMorePayments = uiState.hasMorePayments,
+                            onLoadMore = adminVm::loadMorePayments
                         )
                         AdminTab.COMPATIBILITY -> CompatibilityDashboardScreen(
                             localDeviceSnapshot = uiState.localDeviceSnapshot,

@@ -54,36 +54,25 @@ export class InMemoryTransactionalStore implements DataStore {
   async runTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
     const staged = new Map<string, DocData | null>();
     const outer = this;
+    let hasWritten = false;
 
-    function mergeCollection(collectionPath: string): Array<{ id: string; data: DocData }> {
-      const merged = new Map<string, DocData>();
-      for (const item of outer.listDocs(collectionPath)) {
-        merged.set(item.id, item.data);
+    function assertReadBeforeWrite(op: string, targetPath: string): void {
+      if (hasWritten) {
+        throw new Error(
+          `Firestore transaction violation: ${op}("${targetPath}") called after a write inside runTransaction. All reads must occur before any write.`
+        );
       }
-      const prefix = collectionPath.endsWith('/') ? collectionPath : `${collectionPath}/`;
-      for (const [key, val] of staged.entries()) {
-        if (key.startsWith(prefix)) {
-          const remainder = key.slice(prefix.length);
-          if (!remainder.includes('/')) {
-            if (val === null) merged.delete(remainder);
-            else merged.set(remainder, structuredClone(val));
-          }
-        }
-      }
-      return Array.from(merged.entries()).map(([id, data]) => ({ id, data }));
     }
 
     const tx: TxContext = {
       async get(path: string): Promise<DocData | null> {
-        if (staged.has(path)) {
-          const v = staged.get(path);
-          return v ? structuredClone(v) : null;
-        }
+        assertReadBeforeWrite('get', path);
         return outer.snapshotDoc(path);
       },
       async list(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
+        assertReadBeforeWrite('list', collectionPath);
         // Simulates Firestore adapter bounded list cap (default 200)
-        return mergeCollection(collectionPath).slice(0, outer.maxListLimit);
+        return outer.listDocs(collectionPath).slice(0, outer.maxListLimit);
       },
       async queryByField(
         collectionPath: string,
@@ -91,14 +80,18 @@ export class InMemoryTransactionalStore implements DataStore {
         value: string | number | boolean,
         limitCount = 100
       ): Promise<Array<{ id: string; data: DocData }>> {
-        return mergeCollection(collectionPath)
+        assertReadBeforeWrite('queryByField', `${collectionPath}?${field}=${String(value)}`);
+        return outer
+          .listDocs(collectionPath)
           .filter((item) => item.data[field] === value)
           .slice(0, limitCount);
       },
       set(path: string, data: DocData): void {
+        hasWritten = true;
         staged.set(path, structuredClone(data));
       },
       update(path: string, partial: DocData): void {
+        hasWritten = true;
         const current = staged.has(path) ? staged.get(path) : outer.docs.get(path);
         if (!current) {
           throw new Error(`Cannot update missing document: ${path}`);
@@ -106,6 +99,7 @@ export class InMemoryTransactionalStore implements DataStore {
         staged.set(path, { ...structuredClone(current), ...structuredClone(partial) });
       },
       delete(path: string): void {
+        hasWritten = true;
         staged.set(path, null);
       },
     };

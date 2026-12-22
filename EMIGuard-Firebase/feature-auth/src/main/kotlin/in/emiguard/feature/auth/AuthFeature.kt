@@ -469,6 +469,7 @@ fun SignInScreen(
     var orgId by remember { mutableStateOf(uiState.pendingInviteOrgId ?: uiState.activeOrgId) }
     var inviteCode by remember { mutableStateOf(uiState.pendingInviteCode ?: "") }
     var acceptedPrivacy by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.pendingInviteCode, uiState.pendingInviteOrgId) {
         if (!uiState.pendingInviteCode.isNullOrBlank()) {
@@ -600,6 +601,27 @@ fun SignInScreen(
                             )
                         }
                         Spacer(modifier = Modifier.height(EmiGuardSpacing.Md))
+                        if (showQrScanner) {
+                            QrInviteScannerCard(
+                                onInviteScanned = { parsed ->
+                                    orgId = parsed.organizationId
+                                    inviteCode = "emiguard://invite?org=${parsed.organizationId}&code=${parsed.inviteCode}"
+                                    showQrScanner = false
+                                },
+                                onManualFallback = { showQrScanner = false }
+                            )
+                            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                        } else {
+                            Button(
+                                onClick = { showQrScanner = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
+                                Spacer(modifier = Modifier.padding(4.dp))
+                                Text("Scan Invite QR with Camera")
+                            }
+                            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+                        }
                         OutlinedTextField(
                             value = orgId,
                             onValueChange = { orgId = it },
@@ -628,8 +650,6 @@ fun SignInScreen(
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.Outlined.QrCodeScanner, contentDescription = null)
-                            Spacer(modifier = Modifier.padding(4.dp))
                             Text("Verify QR Payload Format")
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {

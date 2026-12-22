@@ -1,5 +1,6 @@
 package `in`.emiguard.core.firebase
 
+import android.net.Uri
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
@@ -7,6 +8,8 @@ import com.google.firebase.firestore.PersistentCacheSettings
 import com.google.firebase.firestore.Query
 import com.google.firebase.functions.FirebaseFunctions
 import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageMetadata
+import com.google.firebase.storage.UploadTask
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -33,6 +36,7 @@ import `in`.emiguard.core.model.InterestMethod
 import `in`.emiguard.core.model.PaymentMethod
 import `in`.emiguard.core.model.PaymentRecord
 import `in`.emiguard.core.model.PaymentStatus
+import `in`.emiguard.core.model.Product
 import `in`.emiguard.core.model.ProviderKind
 import `in`.emiguard.core.model.ReceiptRecord
 import `in`.emiguard.core.model.StaffMembership
@@ -95,6 +99,35 @@ object FirebaseModule {
     @Provides
     @Singleton
     fun provideStorage(): FirebaseStorage = FirebaseStorage.getInstance()
+}
+
+sealed interface PrivateUploadState {
+    data object Idle : PrivateUploadState
+    data class Uploading(
+        val fileName: String,
+        val storagePath: String,
+        val progressFraction: Float,
+        val bytesTransferred: Long,
+        val totalBytes: Long
+    ) : PrivateUploadState
+
+    data class Completed(
+        val fileName: String,
+        val storagePath: String,
+        val contentType: String
+    ) : PrivateUploadState
+
+    data class Cancelled(val fileName: String) : PrivateUploadState
+
+    data class Failed(
+        val fileName: String,
+        val storagePath: String,
+        val message: String
+    ) : PrivateUploadState
+}
+
+class PrivateUploadHandle(private val task: UploadTask) {
+    fun cancel(): Boolean = task.cancel()
 }
 
 /**
@@ -184,6 +217,95 @@ class EmiGuardFirebaseGateway @Inject constructor(
             onSuccess = { AppResult.Success(it) },
             onFailure = { AppResult.Error(it.message ?: "Failed to fetch inventory", cause = it) }
         )
+
+    suspend fun listProducts(orgId: String, limitCount: Long = 100L): AppResult<List<Product>> =
+        runCatching {
+            val snap = firestore
+                .collection("organizations").document(orgId)
+                .collection("products")
+                .whereEqualTo("organizationId", orgId)
+                .limit(limitCount)
+                .get()
+                .await()
+            snap.documents.map { d ->
+                Product(
+                    productId = d.getString("productId") ?: d.id,
+                    organizationId = orgId,
+                    category = d.getString("category") ?: "",
+                    brand = d.getString("brand") ?: "",
+                    modelName = d.getString("modelName") ?: "",
+                    purchasePricePaise = d.getLong("purchasePricePaise") ?: 0L,
+                    sellingPricePaise = d.getLong("sellingPricePaise") ?: 0L,
+                    active = d.getBoolean("active") ?: true
+                )
+            }
+        }.fold(
+            onSuccess = { AppResult.Success(it) },
+            onFailure = { AppResult.Error(it.message ?: "Failed to fetch product catalog", cause = it) }
+        )
+
+    fun uploadPrivateCustomerFile(
+        orgId: String,
+        customerId: String,
+        folder: String,
+        fileName: String,
+        contentType: String,
+        fileSizeBytes: Long,
+        sourceUri: Uri? = null,
+        sourceBytes: ByteArray? = null,
+        onStateChange: (PrivateUploadState) -> Unit
+    ): PrivateUploadHandle? {
+        val allowedFolders = setOf("profile", "kyc", "guarantor_kyc", "signatures", "consent_evidence")
+        val allowedMimes = setOf("image/jpeg", "image/png", "image/webp", "application/pdf")
+        val maxBytes = 5L * 1024L * 1024L
+        val safeName = fileName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val storagePath = "organizations/$orgId/customers/$customerId/$folder/$safeName"
+
+        if (folder !in allowedFolders || safeName.isBlank() || safeName.contains("..")) {
+            onStateChange(PrivateUploadState.Failed(safeName, storagePath, "Invalid private storage path or folder."))
+            return null
+        }
+        if (contentType !in allowedMimes) {
+            onStateChange(PrivateUploadState.Failed(safeName, storagePath, "Unsupported file type. Allowed: JPG, PNG, WebP, or PDF."))
+            return null
+        }
+        if ((folder == "profile" || folder == "signatures") && contentType == "application/pdf") {
+            onStateChange(PrivateUploadState.Failed(safeName, storagePath, "Photos and signatures must be JPEG, PNG, or WebP images."))
+            return null
+        }
+        if (fileSizeBytes <= 0L || fileSizeBytes > maxBytes) {
+            onStateChange(PrivateUploadState.Failed(safeName, storagePath, "File must be non-empty and smaller than 5 MB."))
+            return null
+        }
+
+        val metadata = StorageMetadata.Builder()
+            .setContentType(contentType)
+            .setCacheControl("private, max-age=0, no-store")
+            .build()
+        val ref = storage.reference.child(storagePath)
+        val task = when {
+            sourceBytes != null -> ref.putBytes(sourceBytes, metadata)
+            sourceUri != null -> ref.putFile(sourceUri, metadata)
+            else -> {
+                onStateChange(PrivateUploadState.Failed(safeName, storagePath, "No file source provided for upload."))
+                return null
+            }
+        }
+
+        onStateChange(PrivateUploadState.Uploading(safeName, storagePath, 0f, 0L, fileSizeBytes))
+        task.addOnProgressListener { snap ->
+            val total = snap.totalByteCount.coerceAtLeast(1L)
+            val frac = (snap.bytesTransferred.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            onStateChange(PrivateUploadState.Uploading(safeName, storagePath, frac, snap.bytesTransferred, total))
+        }.addOnSuccessListener {
+            onStateChange(PrivateUploadState.Completed(safeName, storagePath, contentType))
+        }.addOnCanceledListener {
+            onStateChange(PrivateUploadState.Cancelled(safeName))
+        }.addOnFailureListener { err ->
+            onStateChange(PrivateUploadState.Failed(safeName, storagePath, err.message ?: "Private upload failed."))
+        }
+        return PrivateUploadHandle(task)
+    }
 
     suspend fun listAgreements(
         orgId: String,
@@ -405,8 +527,9 @@ class EmiGuardFirebaseGateway @Inject constructor(
     suspend fun listGuarantors(orgId: String, customerId: String): AppResult<List<Guarantor>> = runCatching {
         val snap = firestore
             .collection("organizations").document(orgId)
-            .collection("customers").document(customerId)
             .collection("guarantors")
+            .whereEqualTo("organizationId", orgId)
+            .whereEqualTo("customerId", customerId)
             .limit(20L)
             .get()
             .await()
@@ -431,22 +554,24 @@ class EmiGuardFirebaseGateway @Inject constructor(
     ): AppResult<List<CustomerDocumentRecord>> = runCatching {
         val snap = firestore
             .collection("organizations").document(orgId)
-            .collection("customers").document(customerId)
             .collection("customer_documents")
+            .whereEqualTo("organizationId", orgId)
+            .whereEqualTo("customerId", customerId)
             .limit(50L)
             .get()
             .await()
         snap.documents.map { d ->
+            val path = d.getString("storagePath") ?: ""
             CustomerDocumentRecord(
-                documentId = d.getString("documentId") ?: d.id,
+                documentId = d.getString("docId") ?: d.getString("documentId") ?: d.id,
                 organizationId = orgId,
                 customerId = customerId,
                 agreementId = d.getString("agreementId"),
-                kind = d.getString("kind") ?: "KYC_DOCUMENT",
-                fileName = d.getString("fileName") ?: "",
-                storagePath = d.getString("storagePath") ?: "",
-                mimeType = d.getString("mimeType") ?: "application/pdf",
-                uploadedAt = d.getString("uploadedAt") ?: ""
+                kind = d.getString("documentType") ?: d.getString("kind") ?: "KYC_ID",
+                fileName = d.getString("fileName") ?: path.substringAfterLast('/'),
+                storagePath = path,
+                mimeType = d.getString("contentType") ?: d.getString("mimeType") ?: "application/pdf",
+                uploadedAt = d.getString("createdAt") ?: d.getString("uploadedAt") ?: ""
             )
         }
     }.fold(
@@ -666,7 +791,9 @@ class EmiGuardFirebaseGateway @Inject constructor(
         val docType = when (kind.trim().uppercase()) {
             "KYC_ID", "ID_PROOF", "ADDRESS_PROOF" -> "KYC_ID"
             "CUSTOMER_PHOTO", "PHOTO" -> "CUSTOMER_PHOTO"
+            "GUARANTOR_KYC", "GUARANTOR_ID" -> "GUARANTOR_KYC"
             "SIGNATURE" -> "SIGNATURE"
+            "CONSENT_EVIDENCE", "CONSENT" -> "CONSENT_EVIDENCE"
             else -> "OTHER"
         }
         return callFunction(

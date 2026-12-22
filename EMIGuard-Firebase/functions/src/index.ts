@@ -38,7 +38,9 @@ const CALLABLE_SECURITY_OPTIONS: CallableOptions = {
 };
 
 const firestoreDb = admin.firestore();
-const storageBucket = admin.storage().bucket();
+function getStorageBucket() {
+  return admin.storage().bucket();
+}
 
 const adminStore: DataStore = {
   nowIso: () => new Date().toISOString(),
@@ -292,7 +294,7 @@ export const generateFinancialDocument = onCall(CALLABLE_SECURITY_OPTIONS, async
       toAuth(req),
       assertObjectPayload(req.data) as Parameters<typeof service.generateDocumentPdf>[1]
     );
-    await storageBucket.file(result.storagePath).save(result.pdfBuffer, {
+    await getStorageBucket().file(result.storagePath).save(result.pdfBuffer, {
       contentType: 'application/pdf',
       resumable: false,
       metadata: {

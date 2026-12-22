@@ -1,4 +1,5 @@
 node_modules/
+**/node_modules/
 build/
 dist/
 coverage/
@@ -6,3 +7,17 @@ coverage/
 *.log
 .env*
 !.env.example
+*.pem
+*.p12
+*.jks
+*.keystore
+EMIGuard-Firebase/functions/lib/
+functions/lib/
+EMIGuard-Firebase/emulator-data/
+EMIGuard-Firebase/artifacts/
+EMIGuard-Firebase/docs/*.zip
+EMIGuard-Firebase/app-admin/src/*/google-services.json
+EMIGuard-Firebase/app-customer/src/*/google-services.json
+!EMIGuard-Firebase/app-admin/src/*/google-services.example.json
+!EMIGuard-Firebase/app-customer/src/*/google-services.example.json
+
