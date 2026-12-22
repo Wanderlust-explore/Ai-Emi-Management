@@ -13,6 +13,7 @@ export class InMemoryTransactionalStore implements DataStore {
   private counter = 0;
   private fixedIso: string;
   private readonly maxListLimit: number;
+  private txChain: Promise<unknown> = Promise.resolve();
 
   constructor(initialIso = '2027-01-10T10:00:00.000Z', maxListLimit = 200) {
     this.fixedIso = initialIso;
@@ -52,64 +53,70 @@ export class InMemoryTransactionalStore implements DataStore {
   }
 
   async runTransaction<T>(fn: (tx: TxContext) => Promise<T>): Promise<T> {
-    const staged = new Map<string, DocData | null>();
-    const outer = this;
-    let hasWritten = false;
+    const execute = async (): Promise<T> => {
+      const staged = new Map<string, DocData | null>();
+      const outer = this;
+      let hasWritten = false;
 
-    function assertReadBeforeWrite(op: string, targetPath: string): void {
-      if (hasWritten) {
-        throw new Error(
-          `Firestore transaction violation: ${op}("${targetPath}") called after a write inside runTransaction. All reads must occur before any write.`
-        );
-      }
-    }
-
-    const tx: TxContext = {
-      async get(path: string): Promise<DocData | null> {
-        assertReadBeforeWrite('get', path);
-        return outer.snapshotDoc(path);
-      },
-      async list(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
-        assertReadBeforeWrite('list', collectionPath);
-        // Simulates Firestore adapter bounded list cap (default 200)
-        return outer.listDocs(collectionPath).slice(0, outer.maxListLimit);
-      },
-      async queryByField(
-        collectionPath: string,
-        field: string,
-        value: string | number | boolean,
-        limitCount = 100
-      ): Promise<Array<{ id: string; data: DocData }>> {
-        assertReadBeforeWrite('queryByField', `${collectionPath}?${field}=${String(value)}`);
-        return outer
-          .listDocs(collectionPath)
-          .filter((item) => item.data[field] === value)
-          .slice(0, limitCount);
-      },
-      set(path: string, data: DocData): void {
-        hasWritten = true;
-        staged.set(path, structuredClone(data));
-      },
-      update(path: string, partial: DocData): void {
-        hasWritten = true;
-        const current = staged.has(path) ? staged.get(path) : outer.docs.get(path);
-        if (!current) {
-          throw new Error(`Cannot update missing document: ${path}`);
+      function assertReadBeforeWrite(op: string, targetPath: string): void {
+        if (hasWritten) {
+          throw new Error(
+            `Firestore transaction violation: ${op}("${targetPath}") called after a write inside runTransaction. All reads must occur before any write.`
+          );
         }
-        staged.set(path, { ...structuredClone(current), ...structuredClone(partial) });
-      },
-      delete(path: string): void {
-        hasWritten = true;
-        staged.set(path, null);
-      },
+      }
+
+      const tx: TxContext = {
+        async get(path: string): Promise<DocData | null> {
+          assertReadBeforeWrite('get', path);
+          return outer.snapshotDoc(path);
+        },
+        async list(collectionPath: string): Promise<Array<{ id: string; data: DocData }>> {
+          assertReadBeforeWrite('list', collectionPath);
+          // Simulates Firestore adapter bounded list cap (default 200)
+          return outer.listDocs(collectionPath).slice(0, outer.maxListLimit);
+        },
+        async queryByField(
+          collectionPath: string,
+          field: string,
+          value: string | number | boolean,
+          limitCount = 100
+        ): Promise<Array<{ id: string; data: DocData }>> {
+          assertReadBeforeWrite('queryByField', `${collectionPath}?${field}=${String(value)}`);
+          return outer
+            .listDocs(collectionPath)
+            .filter((item) => item.data[field] === value)
+            .slice(0, limitCount);
+        },
+        set(path: string, data: DocData): void {
+          hasWritten = true;
+          staged.set(path, structuredClone(data));
+        },
+        update(path: string, partial: DocData): void {
+          hasWritten = true;
+          const current = staged.has(path) ? staged.get(path) : outer.docs.get(path);
+          if (!current) {
+            throw new Error(`Cannot update missing document: ${path}`);
+          }
+          staged.set(path, { ...structuredClone(current), ...structuredClone(partial) });
+        },
+        delete(path: string): void {
+          hasWritten = true;
+          staged.set(path, null);
+        },
+      };
+
+      const output = await fn(tx);
+      // Commit staged writes only after fn succeeds
+      for (const [key, val] of staged.entries()) {
+        if (val === null) this.docs.delete(key);
+        else this.docs.set(key, val);
+      }
+      return output;
     };
 
-    const output = await fn(tx);
-    // Commit staged writes only after fn succeeds
-    for (const [key, val] of staged.entries()) {
-      if (val === null) this.docs.delete(key);
-      else this.docs.set(key, val);
-    }
-    return output;
+    const next = this.txChain.then(execute, execute);
+    this.txChain = next.then(() => undefined, () => undefined);
+    return next;
   }
 }

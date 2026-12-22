@@ -72,10 +72,14 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import `in`.emiguard.core.common.AppResult
 import `in`.emiguard.core.common.InrFormatter
 import `in`.emiguard.core.database.UserPreferencesRepository
+import `in`.emiguard.core.designsystem.components.BannerTone
 import `in`.emiguard.core.designsystem.components.CollectionTrendChart
+import `in`.emiguard.core.designsystem.components.InlineBanner
 import `in`.emiguard.core.designsystem.components.MetricCard
 import `in`.emiguard.core.designsystem.components.OfflineStatusBanner
 import `in`.emiguard.core.designsystem.components.QrCodeBitmapView
+import `in`.emiguard.core.designsystem.components.SectionHeader
+import `in`.emiguard.core.designsystem.components.SkeletonList
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
 import `in`.emiguard.core.designsystem.theme.EmiGuardTheme
 import `in`.emiguard.core.firebase.EmiGuardFirebaseGateway
@@ -120,6 +124,8 @@ import `in`.emiguard.feature.payments.PaymentsHistoryScreen
 import `in`.emiguard.feature.reports.ReportsAndAuditScreen
 import `in`.emiguard.feature.sales.NewSaleSubmission
 import `in`.emiguard.feature.sales.NewSaleWizardScreen
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -166,7 +172,9 @@ data class AdminDashboardState(
     val selectedInstallments: List<Installment> = emptyList(),
     val inviteResult: CustomerInvitationResult? = null,
     val statusMessage: String? = null,
-    val showSaleWizard: Boolean = false
+    val showSaleWizard: Boolean = false,
+    val isLoading: Boolean = false,
+    val loadError: String? = null
 ) {
     val metrics: DashboardMetrics
         get() {
@@ -229,20 +237,59 @@ class AdminMainViewModel @Inject constructor(
         val orgId = _state.value.orgId
         val payLimit = _state.value.paymentsLimit
         runLocalCompatibilityCheck()
+        _state.update { it.copy(isLoading = true, loadError = null) }
         viewModelScope.launch {
-            val cust = (gateway.listCustomers(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val prods = (gateway.listProducts(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val devs = (gateway.listDevices(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val agrs = (gateway.listAgreements(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val pays = (gateway.listPayments(orgId, limitCount = payLimit) as? AppResult.Success)?.data ?: emptyList()
-            val logs = (gateway.listAuditLogs(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val summaries = (gateway.listDailyCollectionSummaries(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val branches = (gateway.listBranches(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val staff = (gateway.listStaffMembers(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val disputes = (gateway.listDisputes(orgId) as? AppResult.Success)?.data ?: emptyList()
-            val compat = (gateway.listCompatibilityRegistry(orgId) as? AppResult.Success)?.data ?: emptyList()
-            if (cust.isNotEmpty() || agrs.isNotEmpty() || pays.isNotEmpty()) {
+            val prev = _state.value
+            val errors = mutableListOf<String>()
+
+            val (custRes, prodsRes, devsRes, agrsRes, paysRes, logsRes, summariesRes, branchesRes, staffRes, disputesRes, compatRes) =
+                coroutineScope {
+                    val custD = async { gateway.listCustomers(orgId) }
+                    val prodsD = async { gateway.listProducts(orgId) }
+                    val devsD = async { gateway.listDevices(orgId) }
+                    val agrsD = async { gateway.listAgreements(orgId) }
+                    val paysD = async { gateway.listPayments(orgId, limitCount = payLimit) }
+                    val logsD = async { gateway.listAuditLogs(orgId) }
+                    val summariesD = async { gateway.listDailyCollectionSummaries(orgId) }
+                    val branchesD = async { gateway.listBranches(orgId) }
+                    val staffD = async { gateway.listStaffMembers(orgId) }
+                    val disputesD = async { gateway.listDisputes(orgId) }
+                    val compatD = async { gateway.listCompatibilityRegistry(orgId) }
+                    AdminRefreshBundle(
+                        custD.await(), prodsD.await(), devsD.await(), agrsD.await(),
+                        paysD.await(), logsD.await(), summariesD.await(), branchesD.await(),
+                        staffD.await(), disputesD.await(), compatD.await()
+                    )
+                }
+
+            fun <T> unwrap(name: String, res: AppResult<List<T>>, fallback: List<T>): List<T> =
+                when (res) {
+                    is AppResult.Success -> res.data
+                    is AppResult.Error -> {
+                        errors.add("$name: ${res.message}")
+                        fallback
+                    }
+                }
+
+            val cust = unwrap("customers", custRes, prev.customers)
+            val prods = unwrap("products", prodsRes, prev.products)
+            val devs = unwrap("devices", devsRes, prev.devices)
+            val agrs = unwrap("agreements", agrsRes, prev.agreements)
+            val pays = unwrap("payments", paysRes, prev.payments)
+            val logs = unwrap("audit logs", logsRes, prev.auditLogs)
+            val summaries = unwrap("summaries", summariesRes, prev.dailySummaries)
+            val branches = unwrap("branches", branchesRes, prev.branches)
+            val staff = unwrap("staff", staffRes, prev.staffMembers)
+            val disputes = unwrap("disputes", disputesRes, prev.disputes)
+            val compat = unwrap("compatibility", compatRes, prev.compatibilityEntries)
+
+            if (errors.isEmpty() && (cust.isNotEmpty() || agrs.isNotEmpty() || pays.isNotEmpty())) {
                 prefs.updateLastSync(Instant.now().toString().take(16).replace('T', ' '))
+            }
+            val loadErrorMsg = when {
+                errors.isEmpty() -> null
+                errors.size == 1 -> "Sync warning — ${errors.first()}"
+                else -> "Sync warning — ${errors.size} data sources failed (${errors.first()})"
             }
             _state.update {
                 it.copy(
@@ -257,11 +304,27 @@ class AdminMainViewModel @Inject constructor(
                     branches = branches,
                     staffMembers = staff,
                     disputes = disputes,
-                    compatibilityEntries = compat
+                    compatibilityEntries = compat,
+                    isLoading = false,
+                    loadError = loadErrorMsg
                 )
             }
         }
     }
+
+    private data class AdminRefreshBundle(
+        val cust: AppResult<List<Customer>>,
+        val prods: AppResult<List<Product>>,
+        val devs: AppResult<List<DeviceItem>>,
+        val agrs: AppResult<List<Agreement>>,
+        val pays: AppResult<List<PaymentRecord>>,
+        val logs: AppResult<List<AuditLogEntry>>,
+        val summaries: AppResult<List<DailyCollectionSummary>>,
+        val branches: AppResult<List<Branch>>,
+        val staff: AppResult<List<StaffMembership>>,
+        val disputes: AppResult<List<DisputeRecord>>,
+        val compat: AppResult<List<CompatibilityRegistryEntry>>
+    )
 
     fun loadMorePayments() {
         val nextLimit = (_state.value.paymentsLimit + 50L).coerceAtMost(500L)
@@ -720,17 +783,21 @@ private fun AdminShell(
     val content: @Composable () -> Unit = {
         Column(modifier = Modifier.fillMaxSize()) {
             OfflineStatusBanner(isOnline = isOnline, lastSyncLabel = lastSync)
+            uiState.loadError?.let { err ->
+                InlineBanner(
+                    message = err,
+                    tone = BannerTone.DANGER,
+                    actionLabel = "Retry",
+                    onAction = adminVm::refreshAll,
+                    modifier = Modifier.padding(horizontal = EmiGuardSpacing.Lg, vertical = 4.dp)
+                )
+            }
             if (!isSessionAuthorized) {
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = EmiGuardSpacing.Lg, vertical = 4.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
-                ) {
-                    Text(
-                        "Session verification pending/limited. Privileged actions stay paused until authorized.",
-                        modifier = Modifier.padding(EmiGuardSpacing.Sm),
-                        style = MaterialTheme.typography.labelLarge
-                    )
-                }
+                InlineBanner(
+                    message = "Session verification pending/limited. Privileged actions stay paused until authorized.",
+                    tone = BannerTone.WARNING,
+                    modifier = Modifier.padding(horizontal = EmiGuardSpacing.Lg, vertical = 4.dp)
+                )
             }
             Box(modifier = Modifier.weight(1f)) {
                 if (uiState.showSaleWizard) {
@@ -971,6 +1038,11 @@ private fun AdminDashboardContent(
         }
     }
 
+    if (uiState.isLoading && uiState.agreements.isEmpty() && uiState.customers.isEmpty()) {
+        SkeletonList(count = 5)
+        return
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)
@@ -980,6 +1052,8 @@ private fun AdminDashboardContent(
             Text("${uiState.orgId} • ${uiState.branchId}", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
             Text("Admin Dashboard", style = MaterialTheme.typography.headlineMedium)
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+            SectionHeader(title = "Portfolio Overview")
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Xs))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
                 MetricCard("Total Financed", InrFormatter.formatPaise(m.totalFinancedPaise), modifier = Modifier.weight(1f))
                 MetricCard("Outstanding", InrFormatter.formatPaise(m.totalOutstandingPaise), modifier = Modifier.weight(1f))
@@ -994,7 +1068,9 @@ private fun AdminDashboardContent(
                 MetricCard("Today", InrFormatter.formatPaise(m.todayCollectionsPaise), "Net verified", modifier = Modifier.weight(1f))
                 MetricCard("This Month", InrFormatter.formatPaise(m.monthlyCollectionsPaise), "Net verified", modifier = Modifier.weight(1f))
             }
-            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Md))
+            SectionHeader(title = "Quick Actions")
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Xs))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
                 Button(onClick = onNewSale, modifier = Modifier.weight(1f)) { Text("New EMI Sale") }
                 OutlinedButton(onClick = onGoPayments, modifier = Modifier.weight(1f)) { Text("Collect EMI") }
@@ -1012,6 +1088,7 @@ private fun AdminDashboardContent(
                 Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
                 Card(
                     modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.large,
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
                 ) {
                     Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Payments
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.SupportAgent
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -70,16 +71,22 @@ import `in`.emiguard.core.database.CachedAgreementEntity
 import `in`.emiguard.core.database.CachedInstallmentEntity
 import `in`.emiguard.core.database.OfflineCacheDao
 import `in`.emiguard.core.database.UserPreferencesRepository
-import `in`.emiguard.core.designsystem.components.AgreementStatusChip
+import `in`.emiguard.core.designsystem.components.BannerTone
+import `in`.emiguard.core.designsystem.components.EmiInstallmentCard
 import `in`.emiguard.core.designsystem.components.EmptyStateView
+import `in`.emiguard.core.designsystem.components.FinancialSummaryCard
+import `in`.emiguard.core.designsystem.components.InlineBanner
+import `in`.emiguard.core.designsystem.components.MetricCard
 import `in`.emiguard.core.designsystem.components.OfflineStatusBanner
-import `in`.emiguard.core.designsystem.components.RepaymentProgressBar
+import `in`.emiguard.core.designsystem.components.SectionHeader
+import `in`.emiguard.core.designsystem.components.SkeletonList
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
 import `in`.emiguard.core.designsystem.theme.EmiGuardTheme
 import `in`.emiguard.core.firebase.EmiGuardFirebaseGateway
 import `in`.emiguard.core.model.Agreement
 import `in`.emiguard.core.model.AgreementStatus
 import `in`.emiguard.core.model.AppLanguage
+import `in`.emiguard.core.model.DisputeRecord
 import `in`.emiguard.core.model.DocumentKind
 import `in`.emiguard.core.model.Installment
 import `in`.emiguard.core.model.InstallmentStatus
@@ -118,7 +125,10 @@ data class CustomerUiState(
     val agreements: List<Agreement> = emptyList(),
     val installments: List<Installment> = emptyList(),
     val payments: List<PaymentRecord> = emptyList(),
+    val disputes: List<DisputeRecord> = emptyList(),
     val showingOfflineCache: Boolean = false,
+    val isLoading: Boolean = false,
+    val loadError: String? = null,
     val message: String? = null
 )
 
@@ -133,6 +143,7 @@ class CustomerMainViewModel @Inject constructor(
     val state: StateFlow<CustomerUiState> = _state.asStateFlow()
 
     fun loadForUser(uid: String, preferredOrgId: String) {
+        _state.update { it.copy(isLoading = true, loadError = null) }
         viewModelScope.launch {
             val tenantLinks = (gateway.listUserTenantLinks(uid) as? AppResult.Success)?.data ?: emptyList()
             val resolvedOrgId = when {
@@ -149,6 +160,7 @@ class CustomerMainViewModel @Inject constructor(
                     (gateway.listInstallments(resolvedOrgId, primary.agreementId) as? AppResult.Success)?.data ?: emptyList()
                 } else emptyList()
                 val pays = (gateway.listPayments(resolvedOrgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
+                val disputes = (gateway.listDisputes(resolvedOrgId, onlyForUserUid = uid) as? AppResult.Success)?.data ?: emptyList()
 
                 val nowIso = Instant.now().toString()
                 if (agrs.isNotEmpty()) {
@@ -198,7 +210,10 @@ class CustomerMainViewModel @Inject constructor(
                         agreements = agrs,
                         installments = insts,
                         payments = pays,
-                        showingOfflineCache = false
+                        disputes = disputes,
+                        showingOfflineCache = false,
+                        isLoading = false,
+                        loadError = null
                     )
                 }
             } else {
@@ -251,12 +266,19 @@ class CustomerMainViewModel @Inject constructor(
                     }
                 } else emptyList()
 
+                val errMsg = (agrResult as AppResult.Error).message
                 _state.update {
                     it.copy(
                         orgId = primaryCached?.organizationId ?: resolvedOrgId,
                         agreements = mappedAgrs,
                         installments = cachedInsts,
-                        showingOfflineCache = mappedAgrs.isNotEmpty()
+                        showingOfflineCache = mappedAgrs.isNotEmpty(),
+                        isLoading = false,
+                        loadError = if (mappedAgrs.isNotEmpty()) {
+                            "Live sync unavailable ($errMsg). Showing cached read-only records."
+                        } else {
+                            "Unable to load account records: $errMsg"
+                        }
                     )
                 }
             }
@@ -441,14 +463,31 @@ class CustomerMainActivity : ComponentActivity() {
                                 isOnline = isOnline && !uiState.showingOfflineCache,
                                 lastSyncLabel = lastSync
                             )
+                            uiState.loadError?.let { err ->
+                                InlineBanner(
+                                    message = err,
+                                    tone = if (uiState.showingOfflineCache) BannerTone.WARNING else BannerTone.DANGER,
+                                    actionLabel = "Retry",
+                                    onAction = {
+                                        authState.userUid?.let { uid -> vm.loadForUser(uid, authState.activeOrgId) }
+                                    },
+                                    modifier = Modifier.padding(horizontal = EmiGuardSpacing.Lg, vertical = 4.dp)
+                                )
+                            }
                             Box(modifier = Modifier.weight(1f)) {
                                 when (activeTab) {
                                     CustomerTab.HOME -> CustomerHomeContent(
                                         orgId = uiState.orgId,
                                         agreements = uiState.agreements,
+                                        installments = uiState.installments,
+                                        isLoading = uiState.isLoading,
+                                        onViewSchedule = { activeTab = CustomerTab.INSTALLMENTS },
                                         onRequestStatement = { agrId -> vm.requestDocument(agrId, DocumentKind.ACCOUNT_STATEMENT) }
                                     )
-                                    CustomerTab.INSTALLMENTS -> CustomerInstallmentsContent(uiState.installments)
+                                    CustomerTab.INSTALLMENTS -> CustomerInstallmentsContent(
+                                        installments = uiState.installments,
+                                        isLoading = uiState.isLoading
+                                    )
                                     CustomerTab.PAYMENTS -> PaymentsHistoryScreen(
                                         payments = uiState.payments,
                                         isAdmin = false,
@@ -461,7 +500,8 @@ class CustomerMainActivity : ComponentActivity() {
                                         shopName = uiState.orgId.replace('-', ' ').replaceFirstChar { it.uppercase() },
                                         supportPhone = stringResource(R.string.contact_store_support),
                                         supportEmail = "support@shivamelectronics.in",
-                                        onSubmitDispute = vm::submitDispute
+                                        onSubmitDispute = vm::submitDispute,
+                                        disputes = uiState.disputes
                                     )
                                     CustomerTab.PROFILE -> CustomerProfileContent(
                                         linkedTenants = uiState.linkedTenants,
@@ -537,8 +577,15 @@ class CustomerMainActivity : ComponentActivity() {
 private fun CustomerHomeContent(
     orgId: String,
     agreements: List<Agreement>,
+    installments: List<Installment>,
+    isLoading: Boolean,
+    onViewSchedule: () -> Unit,
     onRequestStatement: (String) -> Unit
 ) {
+    if (isLoading && agreements.isEmpty()) {
+        SkeletonList(count = 3)
+        return
+    }
     val primary = agreements.firstOrNull()
     if (primary == null) {
         EmptyStateView(
@@ -547,6 +594,7 @@ private fun CustomerHomeContent(
         )
         return
     }
+    val remainingCount = installments.count { it.status != InstallmentStatus.PAID }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Md)
@@ -557,30 +605,47 @@ private fun CustomerHomeContent(
             Text("${primary.productLabel} • ${primary.agreementNumber}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         item {
-            Card(
+            FinancialSummaryCard(
+                label = stringResource(R.string.outstanding_balance),
+                primaryAmount = InrFormatter.formatPaise(primary.outstandingPaise),
+                statusLabel = primary.status.name,
+                paidPaise = primary.totalPaidPaise,
+                totalPaise = primary.totalRepaymentPaise,
+                leftFooterLabel = stringResource(R.string.total_paid),
+                leftFooterValue = InrFormatter.formatPaise(primary.totalPaidPaise),
+                rightFooterLabel = "Monthly EMI",
+                rightFooterValue = InrFormatter.formatPaise(primary.regularInstallmentPaise)
+            )
+        }
+        item {
+            SectionHeader(title = "Next Payment")
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Xs))
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)
             ) {
-                Column(modifier = Modifier.padding(EmiGuardSpacing.Lg), verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(R.string.outstanding_balance), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        AgreementStatusChip(status = primary.status.name)
-                    }
-                    Text(
-                        InrFormatter.formatPaise(primary.outstandingPaise),
-                        style = MaterialTheme.typography.displaySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    RepaymentProgressBar(paidPaise = primary.totalPaidPaise, totalPaise = primary.totalRepaymentPaise)
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("${stringResource(R.string.total_paid)}: ${InrFormatter.formatPaise(primary.totalPaidPaise)}", style = MaterialTheme.typography.labelLarge)
-                        Text("EMI: ${InrFormatter.formatPaise(primary.regularInstallmentPaise)}", style = MaterialTheme.typography.labelLarge)
-                    }
-                }
+                MetricCard(
+                    title = "Next Due Date",
+                    value = primary.nextDueDate ?: "Settled",
+                    subtitle = if (remainingCount > 0) "$remainingCount installments left" else "Up to date",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricCard(
+                    title = "Total Financed",
+                    value = InrFormatter.formatPaise(primary.totalRepaymentPaise),
+                    subtitle = "${primary.tenureMonths} mo tenure",
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
         item {
+            Button(
+                onClick = onViewSchedule,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("View Installment Schedule")
+            }
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
             OutlinedButton(
                 onClick = { onRequestStatement(primary.agreementId) },
                 modifier = Modifier.fillMaxWidth()
@@ -596,7 +661,14 @@ private fun CustomerHomeContent(
 }
 
 @Composable
-private fun CustomerInstallmentsContent(installments: List<Installment>) {
+private fun CustomerInstallmentsContent(
+    installments: List<Installment>,
+    isLoading: Boolean
+) {
+    if (isLoading && installments.isEmpty()) {
+        SkeletonList(count = 4)
+        return
+    }
     if (installments.isEmpty()) {
         EmptyStateView(
             title = stringResource(R.string.no_installments_title),
@@ -608,26 +680,22 @@ private fun CustomerInstallmentsContent(installments: List<Installment>) {
         modifier = Modifier.fillMaxSize().padding(EmiGuardSpacing.Lg),
         verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)
     ) {
+        item {
+            SectionHeader(
+                title = stringResource(R.string.tab_installments),
+                countLabel = installments.size.toString()
+            )
+        }
         items(installments, key = { it.installmentId }) { inst ->
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Row(
-                    modifier = Modifier.padding(EmiGuardSpacing.Md).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(stringResource(R.string.installment_label, inst.installmentNumber), style = MaterialTheme.typography.titleMedium)
-                        Text(stringResource(R.string.due_date_label, inst.dueDate), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        Text(InrFormatter.formatPaise(inst.amountDuePaise), style = MaterialTheme.typography.titleMedium)
-                        AgreementStatusChip(status = inst.status.name)
-                    }
-                }
-            }
+            EmiInstallmentCard(
+                title = stringResource(R.string.installment_label, inst.installmentNumber),
+                dueDateLabel = stringResource(R.string.due_date_label, inst.dueDate),
+                amountDueText = InrFormatter.formatPaise(inst.amountDuePaise),
+                paidBreakdownText = if (inst.amountPaidPaise > 0L) {
+                    "Paid: ${InrFormatter.formatPaise(inst.amountPaidPaise)}"
+                } else null,
+                status = inst.status.name
+            )
         }
     }
 }

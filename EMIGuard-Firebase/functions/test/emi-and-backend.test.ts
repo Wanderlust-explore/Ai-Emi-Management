@@ -1295,4 +1295,275 @@ describe('Phase 3 Regression Suite — ISS-023 Strict Firestore Read-Before-Writ
   });
 });
 
+describe('Phase 7 Financial Integrity & Edge-Case Verification Suite', () => {
+  it('reconciles canonical ₹20,000 / ₹5,000 / ₹15,000 / 12% flat / 6m financing exactly', () => {
+    const res = calculateEmiSchedule({
+      productPricePaise: 2000000,
+      downPaymentPaise: 500000,
+      annualRateBps: 1200,
+      tenureMonths: 6,
+      processingFeePaise: 0,
+      method: 'FLAT_RATE',
+      firstDueDate: '2027-01-15',
+      roundToRupee: true,
+    });
+    assert.equal(res.principalPaise, 1500000);
+    assert.equal(res.totalInterestPaise, 90000);
+    assert.equal(res.totalRepaymentPaise, 1590000);
+    assert.equal(res.regularInstallmentPaise, 265000);
+    assert.equal(res.finalInstallmentPaise, 265000);
+    assert.equal(res.totalCostOfPurchasePaise, 2090000);
+    assert.equal(res.installments.length, 6);
+    assert.equal(
+      res.installments.reduce((s, i) => s + i.amountDuePaise, 0),
+      1590000
+    );
+    assert.equal(
+      res.installments.reduce((s, i) => s + i.principalComponentPaise, 0),
+      1500000
+    );
+    assert.equal(
+      res.installments.reduce((s, i) => s + i.interestComponentPaise, 0),
+      90000
+    );
+  });
 
+  it('handles zero-interest financing and collapses 0 bps flat/reducing to ZERO_INTEREST', () => {
+    const zeroExplicit = calculateEmiSchedule({
+      productPricePaise: 1200000,
+      downPaymentPaise: 200000,
+      annualRateBps: 0,
+      tenureMonths: 5,
+      processingFeePaise: 0,
+      method: 'ZERO_INTEREST',
+      firstDueDate: '2027-01-10',
+      roundToRupee: true,
+    });
+    assert.equal(zeroExplicit.method, 'ZERO_INTEREST');
+    assert.equal(zeroExplicit.totalInterestPaise, 0);
+    assert.equal(zeroExplicit.totalRepaymentPaise, 1000000);
+    assert.equal(zeroExplicit.regularInstallmentPaise, 200000);
+
+    const zeroFromFlat = calculateEmiSchedule({
+      productPricePaise: 1000000,
+      downPaymentPaise: 0,
+      annualRateBps: 0,
+      tenureMonths: 3,
+      processingFeePaise: 25000,
+      method: 'FLAT_RATE',
+      firstDueDate: '2027-01-10',
+      roundToRupee: true,
+    });
+    assert.equal(zeroFromFlat.method, 'ZERO_INTEREST');
+    assert.equal(zeroFromFlat.totalInterestPaise, 0);
+    assert.equal(zeroFromFlat.totalCostOfPurchasePaise, 1025000);
+    assert.equal(
+      zeroFromFlat.installments.reduce((s, i) => s + i.amountDuePaise, 0),
+      1000000
+    );
+    assert.equal(zeroFromFlat.regularInstallmentPaise, 333300);
+    assert.equal(zeroFromFlat.finalInstallmentPaise, 333400);
+  });
+
+  it('preserves exact paise sums with final-installment rounding adjustment (flat & reducing)', () => {
+    for (const roundToRupee of [true, false]) {
+      for (const method of ['FLAT_RATE', 'REDUCING_BALANCE'] as const) {
+        const res = calculateEmiSchedule({
+          productPricePaise: 1750000,
+          downPaymentPaise: 250000,
+          annualRateBps: 1350,
+          tenureMonths: 7,
+          processingFeePaise: 10000,
+          method,
+          firstDueDate: '2027-01-15',
+          roundToRupee,
+        });
+        const sumDue = res.installments.reduce((s, i) => s + i.amountDuePaise, 0);
+        const sumPrin = res.installments.reduce((s, i) => s + i.principalComponentPaise, 0);
+        const sumInt = res.installments.reduce((s, i) => s + i.interestComponentPaise, 0);
+        assert.equal(sumDue, res.totalRepaymentPaise);
+        assert.equal(sumPrin, res.principalPaise);
+        assert.equal(sumPrin + sumInt, res.totalRepaymentPaise);
+        assert.equal(res.installments.at(-1)?.remainingPrincipalAfterPaise, 0);
+      }
+    }
+  });
+
+  it('rejects invalid financing inputs (rates, tenure, down payment, fee, NaN)', () => {
+    const base = {
+      productPricePaise: 2000000,
+      downPaymentPaise: 500000,
+      annualRateBps: 1200,
+      tenureMonths: 6,
+      processingFeePaise: 0,
+      method: 'FLAT_RATE' as const,
+      firstDueDate: '2027-01-15',
+      roundToRupee: true,
+    };
+
+    assert.throws(() => calculateEmiSchedule({ ...base, annualRateBps: 6001 }), /0% and 60%/);
+    assert.throws(() => calculateEmiSchedule({ ...base, annualRateBps: -1 }), /0% and 60%/);
+    assert.throws(() => calculateEmiSchedule({ ...base, annualRateBps: Number.NaN }), /safe integer/);
+    assert.throws(() => calculateEmiSchedule({ ...base, tenureMonths: 0 }), /1 and 60/);
+    assert.throws(() => calculateEmiSchedule({ ...base, tenureMonths: -3 }), /1 and 60/);
+    assert.throws(() => calculateEmiSchedule({ ...base, tenureMonths: 61 }), /1 and 60/);
+    assert.throws(() => calculateEmiSchedule({ ...base, downPaymentPaise: 2000000 }), /Down payment/);
+    assert.throws(() => calculateEmiSchedule({ ...base, downPaymentPaise: 2500000 }), /Down payment/);
+    assert.throws(() => calculateEmiSchedule({ ...base, downPaymentPaise: -100 }), /Down payment/);
+    assert.throws(() => calculateEmiSchedule({ ...base, productPricePaise: 0 }), /greater than zero/);
+    assert.throws(() => calculateEmiSchedule({ ...base, processingFeePaise: -50 }), /negative/);
+  });
+
+  it('handles month-end clamping and leap year transitions accurately', () => {
+    assert.equal(addMonthsIso('2027-01-31', 1), '2027-02-28');
+    assert.equal(addMonthsIso('2027-01-31', 2), '2027-03-31');
+    assert.equal(addMonthsIso('2027-01-31', 3), '2027-04-30');
+    assert.equal(addMonthsIso('2028-01-31', 1), '2028-02-29'); // leap year
+    assert.equal(addMonthsIso('2028-01-31', 2), '2028-03-31');
+    assert.equal(addMonthsIso('2027-12-31', 2), '2028-02-29'); // crosses into leap year
+  });
+
+  it('validates zero/negative/NaN payment allocations, partial overdue, and advance multi-installment split', () => {
+    const insts: StoredInstallment[] = [1, 2, 3].map((n) => ({
+      installmentId: `i_${n}`,
+      organizationId: 'org-t',
+      agreementId: 'agr-t',
+      linkedUserId: null,
+      installmentNumber: n,
+      dueDate: `2027-0${n}-10`,
+      amountDuePaise: 100000,
+      principalComponentPaise: 90000,
+      interestComponentPaise: 10000,
+      remainingPrincipalAfterPaise: (3 - n) * 90000,
+      amountPaidPaise: 0,
+      status: 'PENDING',
+      paidAt: null,
+    }));
+
+    assert.throws(() => allocatePaymentOldestFirst(insts, 0, '2027-01-15'), /greater than zero/);
+    assert.throws(() => allocatePaymentOldestFirst(insts, -500, '2027-01-15'), /greater than zero/);
+    assert.throws(() => allocatePaymentOldestFirst(insts, Number.NaN, '2027-01-15'), /safe integer/);
+
+    // Partial payment on an overdue installment keeps status OVERDUE
+    const partialOverdue = allocatePaymentOldestFirst(insts, 40000, '2027-01-15');
+    assert.equal(partialOverdue.allocations.length, 1);
+    assert.equal(partialOverdue.allocations[0].newStatus, 'OVERDUE');
+    assert.equal(partialOverdue.allocations[0].allocatedPaise, 40000);
+
+    // Advance payment across 2.5 installments before due date
+    const advance = allocatePaymentOldestFirst(insts, 250000, '2027-01-01');
+    assert.equal(advance.allocations.length, 3);
+    assert.equal(advance.allocations[0].newStatus, 'PAID');
+    assert.equal(advance.allocations[1].newStatus, 'PAID');
+    assert.equal(advance.allocations[2].newStatus, 'PARTIAL');
+    assert.equal(advance.allocations[2].allocatedPaise, 50000);
+    assert.equal(advance.remainingUnallocatedPaise, 0);
+  });
+
+  it('guarantees idempotent concurrent payment replay safety and excludes reversals from net daily summary', async () => {
+    const store = new InMemoryTransactionalStore('2027-05-10T10:00:00.000Z');
+    const svc = new EmiGuardBackendService(store);
+    const owner: AuthContext = { uid: 'p7-owner', emailVerified: true, phoneNumber: '+919900770001' };
+    const orgId = 'shivam-p7';
+
+    const { branchId } = await svc.createOrganization(owner, {
+      organizationId: orgId,
+      name: 'Shivam P7',
+      gstin: '',
+      supportPhone: '+919900770001',
+      supportEmail: 'p7@shivam.in',
+      mainBranchName: 'Main',
+      mainBranchCode: 'MN',
+      address: 'Surat',
+    });
+    const { customerId } = await svc.createCustomer(owner, {
+      organizationId: orgId,
+      branchId,
+      fullName: 'Dev Mehta',
+      phone: '+919800770001',
+      address: 'Surat',
+      consentGiven: true,
+    });
+    const { deviceId } = await svc.registerProductAndDevice(owner, {
+      organizationId: orgId,
+      branchId,
+      productId: 'prod-p7',
+      category: 'SMARTPHONE',
+      brand: 'Vivo',
+      modelName: 'V40',
+      purchasePricePaise: 1700000,
+      sellingPricePaise: 2000000,
+      imei1: '357700112233445',
+    });
+    const sale = await svc.createSaleAtomic(owner, {
+      organizationId: orgId,
+      branchId,
+      customerId,
+      deviceId,
+      agreementNumber: 'SE-P7-0001',
+      downPaymentPaise: 500000,
+      annualRateBps: 1200,
+      tenureMonths: 6,
+      processingFeePaise: 0,
+      method: 'FLAT_RATE',
+      firstDueDate: '2027-06-10',
+      roundToRupee: true,
+      idempotencyKey: 'p7-sale-1',
+      customerConsentAccepted: true,
+      kfsAccepted: true,
+    });
+
+    // Fire 3 concurrent replays with identical idempotency key
+    const replays = await Promise.all([
+      svc.recordPayment(owner, {
+        organizationId: orgId,
+        agreementId: sale.agreementId,
+        amountPaise: 265000,
+        method: 'CASH',
+        idempotencyKey: 'p7-replay-key',
+      }),
+      svc.recordPayment(owner, {
+        organizationId: orgId,
+        agreementId: sale.agreementId,
+        amountPaise: 265000,
+        method: 'CASH',
+        idempotencyKey: 'p7-replay-key',
+      }),
+      svc.recordPayment(owner, {
+        organizationId: orgId,
+        agreementId: sale.agreementId,
+        amountPaise: 265000,
+        method: 'CASH',
+        idempotencyKey: 'p7-replay-key',
+      }),
+    ]);
+
+    const paymentIds = new Set(replays.map((r) => r.paymentId));
+    assert.equal(paymentIds.size, 1);
+    assert.equal(replays.filter((r) => !r.alreadyProcessed).length, 1);
+    assert.equal(replays.filter((r) => r.alreadyProcessed).length, 2);
+
+    const payDocs = store.listDocs(`organizations/${orgId}/payments`);
+    assert.equal(payDocs.length, 1);
+
+    const summaryBefore = store.snapshotDoc(`organizations/${orgId}/daily_collection_summaries/2027-05-10`);
+    assert.equal(summaryBefore?.totalCollectedPaise, 265000);
+    assert.equal(summaryBefore?.reversalPaise ?? 0, 0);
+
+    // Reverse that payment -> net verified collection returns to 0 and reversalPaise tracks 265000
+    await svc.reversePayment(owner, {
+      organizationId: orgId,
+      paymentId: replays[0].paymentId,
+      reason: 'Duplicate cash slip correction',
+      idempotencyKey: 'p7-rev-1',
+    });
+
+    const summaryAfter = store.snapshotDoc(`organizations/${orgId}/daily_collection_summaries/2027-05-10`);
+    assert.equal(summaryAfter?.totalCollectedPaise, 0);
+    assert.equal(summaryAfter?.reversalPaise, 265000);
+
+    const agrFinal = store.snapshotDoc(`organizations/${orgId}/agreements/${sale.agreementId}`);
+    assert.equal(agrFinal?.outstandingPaise, 1590000);
+    assert.equal(agrFinal?.totalPaidPaise, 0);
+  });
+});

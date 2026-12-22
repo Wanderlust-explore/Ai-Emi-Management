@@ -4,22 +4,35 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.os.Build
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationCompat
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
+import `in`.emiguard.core.designsystem.components.EmptyStateView
+import `in`.emiguard.core.designsystem.components.SectionHeader
 import `in`.emiguard.core.designsystem.theme.EmiGuardSpacing
 
 object NotificationChannels {
@@ -101,6 +114,14 @@ class EmiGuardMessagingService : FirebaseMessagingService() {
     }
 }
 
+data class InAppNotificationItem(
+    val id: String,
+    val title: String,
+    val body: String,
+    val timestampLabel: String,
+    val isUnread: Boolean = false
+)
+
 @Composable
 fun NotificationPreferencesCard(
     lockScreenSafe: Boolean,
@@ -110,7 +131,9 @@ fun NotificationPreferencesCard(
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        shape = MaterialTheme.shapes.large,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         Column(modifier = Modifier.padding(EmiGuardSpacing.Md), verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
             Text("Notification Privacy", style = MaterialTheme.typography.titleMedium)
@@ -121,9 +144,87 @@ fun NotificationPreferencesCard(
                 }
                 Switch(checked = lockScreenSafe, onCheckedChange = onToggleLockScreenSafe)
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("Upcoming installment reminders", style = MaterialTheme.typography.bodyMedium)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Upcoming installment reminders", style = MaterialTheme.typography.bodyMedium)
+                    Text("Receive privacy-safe due-date alerts", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Switch(checked = upcomingEnabled, onCheckedChange = onToggleUpcoming)
+            }
+        }
+    }
+}
+
+@Composable
+fun NotificationHistoryCard(
+    items: List<InAppNotificationItem>,
+    onMarkRead: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val unreadCount = items.count { it.isUnread }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)) {
+        SectionHeader(
+            title = "Recent Updates",
+            countLabel = if (unreadCount > 0) "$unreadCount unread" else items.size.toString()
+        )
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            if (items.isEmpty()) {
+                EmptyStateView(
+                    title = "No updates yet",
+                    description = "Verified payment receipts, reminders, and dispute updates will appear here."
+                )
+            } else {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    items.forEachIndexed { idx, item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = item.isUnread) { onMarkRead(item.id) }
+                                .padding(EmiGuardSpacing.Md),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .padding(top = 6.dp)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (item.isUnread) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.outlineVariant
+                                    )
+                            )
+                            Spacer(modifier = Modifier.width(EmiGuardSpacing.Sm))
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(item.title, style = MaterialTheme.typography.titleMedium)
+                                    Text(
+                                        item.timestampLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    item.body,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (idx < items.lastIndex) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
+                    }
+                }
             }
         }
     }

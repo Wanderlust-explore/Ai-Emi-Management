@@ -179,10 +179,24 @@ jobs:
           java -version
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed | grep -E "platform-tools|platforms;android-${{ env.ANDROID_COMPILE_SDK }}|build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
 
-      - name: Setup Gradle 8.11.1
+      - name: Setup Gradle 8.11.1 (cache managed explicitly below)
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-disabled: true
+
+      - name: Cache Gradle wrapper and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-3
+            ~/.gradle/caches/transforms-4
+            ~/.gradle/caches/jars-9
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-${{ hashFiles('EMIGuard-Firebase/gradle/wrapper/**', 'EMIGuard-Firebase/gradle/libs.versions.toml', 'EMIGuard-Firebase/**/*.gradle.kts', 'EMIGuard-Firebase/settings.gradle.kts', 'EMIGuard-Firebase/gradle.properties', 'EMIGuard-Firebase/**/*.lockfile') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-
 
       - name: Bootstrap Gradle wrapper if missing
         run: |
@@ -203,8 +217,23 @@ jobs:
             done
           done
 
-      - name: Compile shared Kotlin & Android modules and run unit tests
+      - name: Warm Admin & Customer dependency caches once (bounded retry)
+        env:
+          RETRY_RUN_LABEL: ci-warm-deps
         run: >
+          python3 ../.github/scripts/gradle-retry.py --
+          ./gradlew
+          --init-script ../.github/scripts/warm-deps.init.gradle.kts
+          :app-admin:warmDependencyCache
+          :app-customer:warmDependencyCache
+          --max-workers=2
+          --stacktrace
+
+      - name: Compile shared Kotlin & Android modules and run unit tests (bounded retry)
+        env:
+          RETRY_RUN_LABEL: ci-shared-modules
+        run: >
+          python3 ../.github/scripts/gradle-retry.py --
           ./gradlew :core-common:test :core-model:test
           :core-designsystem:compileDebugKotlin
           :core-network:testDebugUnitTest
@@ -221,9 +250,10 @@ jobs:
           :feature-notifications:compileDebugKotlin
           :feature-support:compileDebugKotlin
           :feature-compatibility:compileDebugKotlin
+          --max-workers=2
           --stacktrace
 
-      - name: Upload shared module unit test reports
+      - name: Upload shared module unit test and retry logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -231,6 +261,7 @@ jobs:
           path: |
             EMIGuard-Firebase/core-*/build/reports/tests/
             EMIGuard-Firebase/feature-*/build/reports/tests/
+            /tmp/gradle-retry-logs/
           if-no-files-found: ignore
 
   android-admin-build:
@@ -296,10 +327,24 @@ jobs:
           java -version
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed | grep -E "platform-tools|platforms;android-${{ env.ANDROID_COMPILE_SDK }}|build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
 
-      - name: Setup Gradle 8.11.1
+      - name: Setup Gradle 8.11.1 (cache restored below)
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-disabled: true
+
+      - name: Restore Gradle wrapper and dependencies cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-3
+            ~/.gradle/caches/transforms-4
+            ~/.gradle/caches/jars-9
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-${{ hashFiles('EMIGuard-Firebase/gradle/wrapper/**', 'EMIGuard-Firebase/gradle/libs.versions.toml', 'EMIGuard-Firebase/**/*.gradle.kts', 'EMIGuard-Firebase/settings.gradle.kts', 'EMIGuard-Firebase/gradle.properties', 'EMIGuard-Firebase/**/*.lockfile') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-
 
       - name: Bootstrap Gradle wrapper if missing
         run: |
@@ -312,6 +357,9 @@ jobs:
         run: |
           target="app-admin/src/${{ env.EMIGUARD_ENV }}/google-services.json"
           if [ ! -f "$target" ]; then
+            if [ "${{ env.EMIGUARD_ENV }}" != "dev" ]; then
+              echo "::warning::No real ${{ env.EMIGUARD_ENV }} google-services.json present; using template strictly for CI compilation check (NOT a live ${{ env.EMIGUARD_ENV }} build)."
+            fi
             cp "app-admin/src/${{ env.EMIGUARD_ENV }}/google-services.example.json" "$target"
           fi
 
@@ -322,27 +370,54 @@ jobs:
           CAP="$(echo "${ENV_NAME:0:1}" | tr '[:lower:]' '[:upper:]')${ENV_NAME:1}"
           echo "name=$CAP" >> "$GITHUB_OUTPUT"
 
-      - name: Compile, unit test, lint, and assemble Admin debug APK
+      - name: Compile, unit test, lint, and assemble Admin debug APK (bounded retry)
+        env:
+          RETRY_RUN_LABEL: ci-admin-debug
         run: |
-          ./gradlew :app-admin:compile${{ steps.flavor.outputs.name }}DebugKotlin \
-            :app-admin:test${{ steps.flavor.outputs.name }}DebugUnitTest \
-            :app-admin:lint${{ steps.flavor.outputs.name }}Debug \
-            :app-admin:assemble${{ steps.flavor.outputs.name }}Debug \
-            --stacktrace
+          python3 ../.github/scripts/gradle-retry.py -- \
+            ./gradlew :app-admin:compile${{ steps.flavor.outputs.name }}DebugKotlin \
+              :app-admin:test${{ steps.flavor.outputs.name }}DebugUnitTest \
+              :app-admin:lint${{ steps.flavor.outputs.name }}Debug \
+              :app-admin:assemble${{ steps.flavor.outputs.name }}Debug \
+              --max-workers=2 \
+              --stacktrace
 
-      - name: Prepare Admin APK artifact
+      - name: Prepare Admin APK artifact and checksum
         run: |
           mkdir -p artifacts
-          cp app-admin/build/outputs/apk/${{ env.EMIGUARD_ENV }}/debug/*.apk artifacts/EMIGuard-Admin-debug.apk
+          SRC_APK="$(find app-admin/build/outputs/apk/${{ env.EMIGUARD_ENV }}/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [ -z "$SRC_APK" ] || [ ! -s "$SRC_APK" ]; then
+            echo "::error::Expected Admin debug APK was not generated."
+            exit 1
+          fi
+          cp "$SRC_APK" artifacts/EMIGuard-Admin-debug.apk
+          (
+            cd artifacts
+            sha256sum EMIGuard-Admin-debug.apk > SHA256SUMS-admin-debug.txt
+          )
+          if [ "${{ env.EMIGUARD_ENV }}" = "prod" ]; then APP_ID="in.emiguard.admin"; else APP_ID="in.emiguard.admin.${{ env.EMIGUARD_ENV }}"; fi
+          {
+            echo "## EMIGuard Admin Debug APK"
+            echo "- Artifact: \`EMIGuard-Admin-debug.apk\`"
+            echo "- Variant: \`${{ env.EMIGUARD_ENV }}Debug\` (minSdk 26)"
+            echo "- Application ID: \`$APP_ID\`"
+            echo "- Size: \`$(du -h artifacts/EMIGuard-Admin-debug.apk | cut -f1)\` (\`$(wc -c < artifacts/EMIGuard-Admin-debug.apk)\` bytes)"
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo '```'
+            cat artifacts/SHA256SUMS-admin-debug.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload EMIGuard-Admin-debug.apk
         uses: actions/upload-artifact@v4
         with:
           name: EMIGuard-Admin-debug.apk
-          path: EMIGuard-Firebase/artifacts/EMIGuard-Admin-debug.apk
+          path: |
+            EMIGuard-Firebase/artifacts/EMIGuard-Admin-debug.apk
+            EMIGuard-Firebase/artifacts/SHA256SUMS-admin-debug.txt
           if-no-files-found: error
 
-      - name: Upload Admin lint & test reports
+      - name: Upload Admin lint, test & retry reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -351,6 +426,7 @@ jobs:
             EMIGuard-Firebase/app-admin/build/reports/tests/
             EMIGuard-Firebase/app-admin/build/reports/lint-results-*.html
             EMIGuard-Firebase/app-admin/build/reports/lint-results-*.xml
+            /tmp/gradle-retry-logs/
           if-no-files-found: ignore
 
   android-customer-build:
@@ -416,10 +492,24 @@ jobs:
           java -version
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed | grep -E "platform-tools|platforms;android-${{ env.ANDROID_COMPILE_SDK }}|build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
 
-      - name: Setup Gradle 8.11.1
+      - name: Setup Gradle 8.11.1 (cache restored below)
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-disabled: true
+
+      - name: Restore Gradle wrapper and dependencies cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-3
+            ~/.gradle/caches/transforms-4
+            ~/.gradle/caches/jars-9
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-${{ hashFiles('EMIGuard-Firebase/gradle/wrapper/**', 'EMIGuard-Firebase/gradle/libs.versions.toml', 'EMIGuard-Firebase/**/*.gradle.kts', 'EMIGuard-Firebase/settings.gradle.kts', 'EMIGuard-Firebase/gradle.properties', 'EMIGuard-Firebase/**/*.lockfile') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-
 
       - name: Bootstrap Gradle wrapper if missing
         run: |
@@ -432,6 +522,9 @@ jobs:
         run: |
           target="app-customer/src/${{ env.EMIGUARD_ENV }}/google-services.json"
           if [ ! -f "$target" ]; then
+            if [ "${{ env.EMIGUARD_ENV }}" != "dev" ]; then
+              echo "::warning::No real ${{ env.EMIGUARD_ENV }} google-services.json present; using template strictly for CI compilation check (NOT a live ${{ env.EMIGUARD_ENV }} build)."
+            fi
             cp "app-customer/src/${{ env.EMIGUARD_ENV }}/google-services.example.json" "$target"
           fi
 
@@ -442,27 +535,54 @@ jobs:
           CAP="$(echo "${ENV_NAME:0:1}" | tr '[:lower:]' '[:upper:]')${ENV_NAME:1}"
           echo "name=$CAP" >> "$GITHUB_OUTPUT"
 
-      - name: Compile, unit test, lint, and assemble Customer debug APK
+      - name: Compile, unit test, lint, and assemble Customer debug APK (bounded retry)
+        env:
+          RETRY_RUN_LABEL: ci-customer-debug
         run: |
-          ./gradlew :app-customer:compile${{ steps.flavor.outputs.name }}DebugKotlin \
-            :app-customer:test${{ steps.flavor.outputs.name }}DebugUnitTest \
-            :app-customer:lint${{ steps.flavor.outputs.name }}Debug \
-            :app-customer:assemble${{ steps.flavor.outputs.name }}Debug \
-            --stacktrace
+          python3 ../.github/scripts/gradle-retry.py -- \
+            ./gradlew :app-customer:compile${{ steps.flavor.outputs.name }}DebugKotlin \
+              :app-customer:test${{ steps.flavor.outputs.name }}DebugUnitTest \
+              :app-customer:lint${{ steps.flavor.outputs.name }}Debug \
+              :app-customer:assemble${{ steps.flavor.outputs.name }}Debug \
+              --max-workers=2 \
+              --stacktrace
 
-      - name: Prepare Customer APK artifact
+      - name: Prepare Customer APK artifact and checksum
         run: |
           mkdir -p artifacts
-          cp app-customer/build/outputs/apk/${{ env.EMIGUARD_ENV }}/debug/*.apk artifacts/EMIGuard-Customer-debug.apk
+          SRC_APK="$(find app-customer/build/outputs/apk/${{ env.EMIGUARD_ENV }}/debug -maxdepth 1 -name '*.apk' | head -n 1)"
+          if [ -z "$SRC_APK" ] || [ ! -s "$SRC_APK" ]; then
+            echo "::error::Expected Customer debug APK was not generated."
+            exit 1
+          fi
+          cp "$SRC_APK" artifacts/EMIGuard-Customer-debug.apk
+          (
+            cd artifacts
+            sha256sum EMIGuard-Customer-debug.apk > SHA256SUMS-customer-debug.txt
+          )
+          if [ "${{ env.EMIGUARD_ENV }}" = "prod" ]; then APP_ID="in.emiguard.customer"; else APP_ID="in.emiguard.customer.${{ env.EMIGUARD_ENV }}"; fi
+          {
+            echo "## EMIGuard Customer Debug APK"
+            echo "- Artifact: \`EMIGuard-Customer-debug.apk\`"
+            echo "- Variant: \`${{ env.EMIGUARD_ENV }}Debug\` (minSdk 26)"
+            echo "- Application ID: \`$APP_ID\`"
+            echo "- Size: \`$(du -h artifacts/EMIGuard-Customer-debug.apk | cut -f1)\` (\`$(wc -c < artifacts/EMIGuard-Customer-debug.apk)\` bytes)"
+            echo "- Commit: \`${{ github.sha }}\`"
+            echo '```'
+            cat artifacts/SHA256SUMS-customer-debug.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload EMIGuard-Customer-debug.apk
         uses: actions/upload-artifact@v4
         with:
           name: EMIGuard-Customer-debug.apk
-          path: EMIGuard-Firebase/artifacts/EMIGuard-Customer-debug.apk
+          path: |
+            EMIGuard-Firebase/artifacts/EMIGuard-Customer-debug.apk
+            EMIGuard-Firebase/artifacts/SHA256SUMS-customer-debug.txt
           if-no-files-found: error
 
-      - name: Upload Customer lint & test reports
+      - name: Upload Customer lint, test & retry reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -471,4 +591,5 @@ jobs:
             EMIGuard-Firebase/app-customer/build/reports/tests/
             EMIGuard-Firebase/app-customer/build/reports/lint-results-*.html
             EMIGuard-Firebase/app-customer/build/reports/lint-results-*.xml
+            /tmp/gradle-retry-logs/
           if-no-files-found: ignore

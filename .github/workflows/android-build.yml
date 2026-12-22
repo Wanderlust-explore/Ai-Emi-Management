@@ -98,10 +98,24 @@ jobs:
           java -version
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed | grep -E "platform-tools|platforms;android-${{ env.ANDROID_COMPILE_SDK }}|build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
 
-      - name: Setup Gradle 8.11.1
+      - name: Setup Gradle 8.11.1 (cache managed explicitly below)
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-disabled: true
+
+      - name: Cache Gradle wrapper and dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-3
+            ~/.gradle/caches/transforms-4
+            ~/.gradle/caches/jars-9
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-${{ hashFiles('EMIGuard-Firebase/gradle/wrapper/**', 'EMIGuard-Firebase/gradle/libs.versions.toml', 'EMIGuard-Firebase/**/*.gradle.kts', 'EMIGuard-Firebase/settings.gradle.kts', 'EMIGuard-Firebase/gradle.properties', 'EMIGuard-Firebase/**/*.lockfile') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-
 
       - name: Bootstrap Gradle wrapper if wrapper JAR is absent
         run: |
@@ -112,8 +126,11 @@ jobs:
           chmod +x gradlew
           ./gradlew --version
 
-      - name: Compile all shared modules and run unit tests (incl. ZXing QR round-trip)
+      - name: Compile all shared modules and run unit tests (incl. ZXing QR round-trip, bounded retry)
+        env:
+          RETRY_RUN_LABEL: demo-shared-modules
         run: >
+          python3 ../.github/scripts/gradle-retry.py --
           ./gradlew
           :core-common:test
           :core-model:test
@@ -132,24 +149,33 @@ jobs:
           :feature-notifications:compileDebugKotlin
           :feature-support:compileDebugKotlin
           :feature-compatibility:compileDebugKotlin
+          --max-workers=2
           --stacktrace
 
-      - name: Compile, unit test, lint, and assemble EMIGuard Admin Demo APK
+      - name: Compile, unit test, lint, and assemble EMIGuard Admin Demo APK (bounded retry)
+        env:
+          RETRY_RUN_LABEL: demo-admin
         run: >
+          python3 ../.github/scripts/gradle-retry.py --
           ./gradlew
           :app-admin:compileDemoDebugKotlin
           :app-admin:testDemoDebugUnitTest
           :app-admin:lintDemoDebug
           :app-admin:assembleDemoDebug
+          --max-workers=2
           --stacktrace
 
-      - name: Compile, unit test, lint, and assemble EMIGuard Customer Demo APK
+      - name: Compile, unit test, lint, and assemble EMIGuard Customer Demo APK (bounded retry)
+        env:
+          RETRY_RUN_LABEL: demo-customer
         run: >
+          python3 ../.github/scripts/gradle-retry.py --
           ./gradlew
           :app-customer:compileDemoDebugKotlin
           :app-customer:testDemoDebugUnitTest
           :app-customer:lintDemoDebug
           :app-customer:assembleDemoDebug
+          --max-workers=2
           --stacktrace
 
       - name: Stage Demo APKs and compute SHA-256 checksums
@@ -157,7 +183,7 @@ jobs:
           mkdir -p artifacts/demo
           ADMIN_APK="$(find app-admin/build/outputs/apk/demo/debug -maxdepth 1 -name '*.apk' | head -n 1)"
           CUSTOMER_APK="$(find app-customer/build/outputs/apk/demo/debug -maxdepth 1 -name '*.apk' | head -n 1)"
-          if [ -z "$ADMIN_APK" ] || [ -z "$CUSTOMER_APK" ]; then
+          if [ -z "$ADMIN_APK" ] || [ ! -s "$ADMIN_APK" ] || [ -z "$CUSTOMER_APK" ] || [ ! -s "$CUSTOMER_APK" ]; then
             echo "::error::Expected demo debug APKs were not generated."
             exit 1
           fi
@@ -170,10 +196,10 @@ jobs:
           {
             echo "## Demo APKs Built Successfully"
             echo ""
-            echo "| Artifact | Application ID | Size |"
-            echo "|---|---|---|"
-            echo "| \`EMIGuard-Admin-demo.apk\` | \`in.emiguard.admin.demo\` | $(du -h artifacts/demo/EMIGuard-Admin-demo.apk | cut -f1) |"
-            echo "| \`EMIGuard-Customer-demo.apk\` | \`in.emiguard.customer.demo\` | $(du -h artifacts/demo/EMIGuard-Customer-demo.apk | cut -f1) |"
+            echo "| Artifact | Application ID | Variant | minSdk | Backend | Size | Commit |"
+            echo "|---|---|---|---|---|---|---|"
+            echo "| \`EMIGuard-Admin-demo.apk\` | \`in.emiguard.admin.demo\` | \`demoDebug\` | 26 | None (offline demo) | $(du -h artifacts/demo/EMIGuard-Admin-demo.apk | cut -f1) ($(wc -c < artifacts/demo/EMIGuard-Admin-demo.apk) bytes) | \`${{ github.sha }}\` |"
+            echo "| \`EMIGuard-Customer-demo.apk\` | \`in.emiguard.customer.demo\` | \`demoDebug\` | 26 | None (offline demo) | $(du -h artifacts/demo/EMIGuard-Customer-demo.apk | cut -f1) ($(wc -c < artifacts/demo/EMIGuard-Customer-demo.apk) bytes) | \`${{ github.sha }}\` |"
             echo ""
             echo "### SHA-256 Checksums"
             echo '```'
@@ -201,7 +227,7 @@ jobs:
             EMIGuard-Firebase/artifacts/demo/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Upload unit test and Android Lint reports
+      - name: Upload unit test, Android Lint & retry reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -215,6 +241,7 @@ jobs:
             EMIGuard-Firebase/app-admin/build/reports/lint-results-*.xml
             EMIGuard-Firebase/app-customer/build/reports/lint-results-*.html
             EMIGuard-Firebase/app-customer/build/reports/lint-results-*.xml
+            /tmp/gradle-retry-logs/
           if-no-files-found: ignore
 
   build-staging-apks:
@@ -272,11 +299,13 @@ jobs:
       - name: Report missing staging Firebase configuration
         if: steps.check_staging.outputs.ready != 'true'
         run: |
-          echo "::warning::Staging APKs skipped because valid non-placeholder staging google-services.json files were not provided for both apps."
+          echo "::warning::Staging APKs NOT built: valid non-placeholder staging google-services.json files were not provided for both apps. Zero staging APK artifacts were uploaded."
           {
-            echo "## Staging APKs Skipped"
+            echo "## Staging APKs NOT Built (Missing Real Firebase Staging Config)"
             echo ""
-            echo "Demo APKs built normally above. To enable Staging APKs (\`in.emiguard.admin.staging\` and \`in.emiguard.customer.staging\`), add these GitHub repository secrets with real Firebase staging \`google-services.json\` contents:"
+            echo "No staging APK artifacts were generated or uploaded (placeholder credentials are never used for staging artifacts)."
+            echo ""
+            echo "To enable Staging APKs (\`in.emiguard.admin.staging\` and \`in.emiguard.customer.staging\`), add these GitHub repository secrets with real Firebase staging \`google-services.json\` contents:"
             echo "- \`ADMIN_STAGING_GOOGLE_SERVICES_JSON\` (valid: \`${{ steps.check_staging.outputs.admin_ok }}\`)"
             echo "- \`CUSTOMER_STAGING_GOOGLE_SERVICES_JSON\` (valid: \`${{ steps.check_staging.outputs.customer_ok }}\`)"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -335,11 +364,26 @@ jobs:
           java -version
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed | grep -E "platform-tools|platforms;android-${{ env.ANDROID_COMPILE_SDK }}|build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
 
-      - name: Setup Gradle 8.11.1
+      - name: Setup Gradle 8.11.1 (cache restored below)
         if: steps.check_staging.outputs.ready == 'true'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: ${{ env.GRADLE_VERSION }}
+          cache-disabled: true
+
+      - name: Restore Gradle wrapper and dependencies cache
+        if: steps.check_staging.outputs.ready == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/transforms-3
+            ~/.gradle/caches/transforms-4
+            ~/.gradle/caches/jars-9
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-${{ hashFiles('EMIGuard-Firebase/gradle/wrapper/**', 'EMIGuard-Firebase/gradle/libs.versions.toml', 'EMIGuard-Firebase/**/*.gradle.kts', 'EMIGuard-Firebase/settings.gradle.kts', 'EMIGuard-Firebase/gradle.properties', 'EMIGuard-Firebase/**/*.lockfile') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ env.GRADLE_VERSION }}-
 
       - name: Bootstrap Gradle wrapper if wrapper JAR is absent
         if: steps.check_staging.outputs.ready == 'true'
@@ -349,9 +393,12 @@ jobs:
           fi
           chmod +x gradlew
 
-      - name: Compile, unit test, lint, and assemble Staging APKs
+      - name: Compile, unit test, lint, and assemble Staging APKs (bounded retry)
         if: steps.check_staging.outputs.ready == 'true'
+        env:
+          RETRY_RUN_LABEL: staging-apks
         run: >
+          python3 ../.github/scripts/gradle-retry.py --
           ./gradlew
           :app-admin:compileStagingDebugKotlin
           :app-admin:testStagingDebugUnitTest
@@ -361,6 +408,7 @@ jobs:
           :app-customer:testStagingDebugUnitTest
           :app-customer:lintStagingDebug
           :app-customer:assembleStagingDebug
+          --max-workers=2
           --stacktrace
 
       - name: Stage Staging APKs and compute SHA-256 checksums
@@ -402,7 +450,7 @@ jobs:
             EMIGuard-Firebase/artifacts/staging/SHA256SUMS-staging.txt
           if-no-files-found: error
 
-      - name: Upload Staging lint and test reports
+      - name: Upload Staging lint, test & retry reports
         if: always() && steps.check_staging.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
@@ -414,4 +462,5 @@ jobs:
             EMIGuard-Firebase/app-admin/build/reports/lint-results-*.xml
             EMIGuard-Firebase/app-customer/build/reports/lint-results-*.html
             EMIGuard-Firebase/app-customer/build/reports/lint-results-*.xml
+            /tmp/gradle-retry-logs/
           if-no-files-found: ignore

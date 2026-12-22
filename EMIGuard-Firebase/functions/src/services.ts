@@ -1404,6 +1404,11 @@ export class EmiGuardBackendService {
       const customer = await tx.get(customerPath);
       const summaryPath = `organizations/${orgId}/daily_collection_summaries/${asOfDate}`;
       const existingSummary = await tx.get(summaryPath);
+      const recordedAtRaw = typeof payment.recordedAt === 'string' ? payment.recordedAt : now;
+      const paymentDateKey = recordedAtRaw.slice(0, 10) || asOfDate;
+      const paymentSummaryPath = `organizations/${orgId}/daily_collection_summaries/${paymentDateKey}`;
+      const existingPaymentSummary =
+        paymentDateKey === asOfDate ? existingSummary : await tx.get(paymentSummaryPath);
 
       // Phase 3: compute all financial mutations before any write
       const newTotalPaid = Math.max(0, ((agreement.totalPaidPaise as number) ?? 0) - amountPaise);
@@ -1483,14 +1488,39 @@ export class EmiGuardBackendService {
         });
       }
 
-      tx.set(summaryPath, {
-        dateKey: asOfDate,
-        organizationId: orgId,
-        totalCollectedPaise: (existingSummary?.totalCollectedPaise as number) ?? 0,
-        paymentCount: (existingSummary?.paymentCount as number) ?? 0,
-        reversalPaise: ((existingSummary?.reversalPaise as number) ?? 0) + amountPaise,
-        updatedAt: now,
-      });
+      if (paymentDateKey === asOfDate) {
+        tx.set(summaryPath, {
+          dateKey: asOfDate,
+          organizationId: orgId,
+          totalCollectedPaise: Math.max(
+            0,
+            ((existingSummary?.totalCollectedPaise as number) ?? 0) - amountPaise
+          ),
+          paymentCount: Math.max(0, ((existingSummary?.paymentCount as number) ?? 0) - 1),
+          reversalPaise: ((existingSummary?.reversalPaise as number) ?? 0) + amountPaise,
+          updatedAt: now,
+        });
+      } else {
+        tx.set(paymentSummaryPath, {
+          dateKey: paymentDateKey,
+          organizationId: orgId,
+          totalCollectedPaise: Math.max(
+            0,
+            ((existingPaymentSummary?.totalCollectedPaise as number) ?? 0) - amountPaise
+          ),
+          paymentCount: Math.max(0, ((existingPaymentSummary?.paymentCount as number) ?? 0) - 1),
+          reversalPaise: (existingPaymentSummary?.reversalPaise as number) ?? 0,
+          updatedAt: now,
+        });
+        tx.set(summaryPath, {
+          dateKey: asOfDate,
+          organizationId: orgId,
+          totalCollectedPaise: (existingSummary?.totalCollectedPaise as number) ?? 0,
+          paymentCount: (existingSummary?.paymentCount as number) ?? 0,
+          reversalPaise: ((existingSummary?.reversalPaise as number) ?? 0) + amountPaise,
+          updatedAt: now,
+        });
+      }
 
       writeAuditLog(
         tx,
