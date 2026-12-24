@@ -7,6 +7,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
@@ -62,25 +63,28 @@ class DeviceControlRuntimeTest {
         deviceId: String = "dev-1",
         agreementId: String = "agr-1",
         nonce: String = "nonce-${action.name}-1",
+        commandId: String = "cmd-$nonce",
+        keyId: String = "test-k1",
+        keyPair: KeyPair = serverKeyPair,
         ttlSeconds: Long = 900L,
         approverUid: String? = null
     ): SignedDeviceCommand {
         val now = clock.now()
         val unsigned = SignedDeviceCommand(
-            commandId = "cmd-1",
+            commandId = commandId,
             agreementId = agreementId,
             deviceId = deviceId,
             action = action,
             issuedAtIso = now.toString(),
             expiresAtIso = now.plusSeconds(ttlSeconds).toString(),
             nonce = nonce,
-            keyId = "test-k1",
+            keyId = keyId,
             issuerUid = "staff-1",
             approverUid = approverUid,
             signatureHex = ""
         )
         return unsigned.copy(
-            signatureHex = signWithPrivateKeyForTest(serverKeyPair, unsigned.canonicalPayload())
+            signatureHex = signWithPrivateKeyForTest(keyPair, unsigned.canonicalPayload())
         )
     }
 
@@ -318,5 +322,87 @@ class DeviceControlRuntimeTest {
         assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("SMS_BASIC"))
         assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("PAYMENT_ACCESS"))
         assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("SUPPORT_ACCESS"))
+    }
+
+    @Test
+    fun missingOrRotatedKeysRejectCommandsAndSupportOverlapRotation() {
+        val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+        val rotatedKeyPair = generateTestKeyPair()
+        val rotatedPubPem = toPublicKeyPem(rotatedKeyPair)
+
+        val unlockK1 = signCommand(clock, DeviceCommandAction.UNLOCK, nonce = "rot-u1", keyId = "k1", keyPair = serverKeyPair)
+        val unlockK2 = signCommand(clock, DeviceCommandAction.UNLOCK, nonce = "rot-u2", keyId = "k2", keyPair = rotatedKeyPair)
+        val releaseK2 = signCommand(clock, DeviceCommandAction.RELEASE, nonce = "rot-r2", keyId = "k2", keyPair = rotatedKeyPair)
+
+        val emptyVerifier = CommandVerifier(clock, PublicKeyRing(emptyMap()), "dev-1")
+        assertEquals(
+            CommandVerificationResult.Rejected("KEY_MISSING_OR_UNKNOWN"),
+            emptyVerifier.verify(unlockK1, EffectiveControlFlags(), isPermanentlyReleased = false)
+        )
+
+        val overlapRing = PublicKeyRing(mapOf("k1" to serverPublicKeyPem, "k2" to rotatedPubPem))
+        val overlapVerifier = CommandVerifier(clock, overlapRing, "dev-1")
+        assertEquals(CommandVerificationResult.Accepted, overlapVerifier.verify(unlockK1, EffectiveControlFlags(), false))
+        assertEquals(CommandVerificationResult.Accepted, overlapVerifier.verify(unlockK2, EffectiveControlFlags(), false))
+
+        val retiredRing = PublicKeyRing(mapOf("k2" to rotatedPubPem))
+        val retiredVerifier = CommandVerifier(clock, retiredRing, "dev-1")
+        assertEquals(
+            CommandVerificationResult.Rejected("KEY_MISSING_OR_UNKNOWN"),
+            retiredVerifier.verify(unlockK1.copy(commandId = "cmd-k1-late", nonce = "n-k1-late"), EffectiveControlFlags(), false)
+        )
+        assertEquals(CommandVerificationResult.Accepted, retiredVerifier.verify(releaseK2, EffectiveControlFlags(), false))
+    }
+
+    @Test
+    fun fileReplayStorePersistsUsedCommandIdsAndOfflineReleaseTokensAcrossRestart() {
+        val tmpDir = Files.createTempDirectory("emiguard-replay-kt").toFile()
+        val backingFile = tmpDir.resolve("replay-nonces.txt")
+        try {
+            val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+            val store1 = FileReplayNonceStore(backingFile)
+            val cmdVerifier1 = CommandVerifier(clock, serverPublicKeyPem, "dev-1", "test-k1", store1)
+            val tokVerifier1 = OfflineReleaseTokenVerifier(clock, serverPublicKeyPem, "dev-1", "agr-1", "test-k1", store1)
+
+            val unlock = signCommand(clock, DeviceCommandAction.UNLOCK, nonce = "persist-n1")
+            val unsignedTok = OfflineReleaseToken(
+                tokenId = "off-persist-1",
+                agreementId = "agr-1",
+                deviceId = "dev-1",
+                issuedAtIso = clock.now().toString(),
+                expiresAtIso = clock.now().plusSeconds(3600).toString(),
+                nonce = "off-persist-nonce-1",
+                keyId = "test-k1",
+                signatureHex = ""
+            )
+            val token = unsignedTok.copy(signatureHex = signWithPrivateKeyForTest(serverKeyPair, unsignedTok.canonicalPayload()))
+
+            assertEquals(CommandVerificationResult.Accepted, cmdVerifier1.verify(unlock, EffectiveControlFlags(), false))
+            assertEquals(CommandVerificationResult.Accepted, tokVerifier1.verify(token))
+
+            // Simulate full app restart / device reboot with brand-new instances
+            val store2 = FileReplayNonceStore(backingFile)
+            val cmdVerifier2 = CommandVerifier(clock, serverPublicKeyPem, "dev-1", "test-k1", store2)
+            val tokVerifier2 = OfflineReleaseTokenVerifier(clock, serverPublicKeyPem, "dev-1", "agr-1", "test-k1", store2)
+
+            assertEquals(
+                CommandVerificationResult.Rejected("REPLAY_DETECTED"),
+                cmdVerifier2.verify(unlock, EffectiveControlFlags(), false)
+            )
+            assertEquals(
+                CommandVerificationResult.Rejected("REPLAY_DETECTED"),
+                cmdVerifier2.verify(unlock.copy(nonce = "different-nonce"), EffectiveControlFlags(), false)
+            )
+            assertEquals(
+                CommandVerificationResult.Rejected("TOKEN_ALREADY_USED"),
+                tokVerifier2.verify(token)
+            )
+            assertEquals(
+                CommandVerificationResult.Rejected("TOKEN_ALREADY_USED"),
+                tokVerifier2.verify(token.copy(nonce = "different-tok-nonce"))
+            )
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

@@ -8,9 +8,12 @@ coverage/
 .env*
 !.env.example
 *.pem
+*.key
+*.der
 *.p12
 *.jks
 *.keystore
+service-account*.json
 EMIGuard-Firebase/functions/lib/
 functions/lib/
 EMIGuard-Firebase/emulator-data/

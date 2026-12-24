@@ -1,6 +1,10 @@
 package `in`.emiguard.core.security
 
+import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.KeyFactory
 import java.security.PublicKey
 import java.security.Signature
@@ -122,6 +126,151 @@ object EcdsaCommandVerifier {
     }
 }
 
+/**
+ * Verify-only public key ring supporting zero-downtime key rotation.
+ * Apps load ONLY X.509 SPKI public keys from BuildConfig (:core-security) — never private keys.
+ */
+class PublicKeyRing(
+    keys: Map<String, String> = emptyMap()
+) {
+    private val ring: Map<String, String> = keys.filter { (k, v) -> k.isNotBlank() && v.isNotBlank() }
+
+    fun getPublicKeyPem(keyId: String): String? = if (keyId.isBlank()) null else ring[keyId]
+
+    fun hasAnyKey(): Boolean = ring.isNotEmpty()
+
+    companion object {
+        fun single(keyId: String, publicKeyPem: String): PublicKeyRing =
+            PublicKeyRing(if (keyId.isBlank() || publicKeyPem.isBlank()) emptyMap() else mapOf(keyId to publicKeyPem))
+
+        /**
+         * Reads active + optional previous ECDSA P-256 public key from :core-security BuildConfig.
+         * Both app-admin and app-customer inherit these verify-only fields.
+         */
+        fun fromBuildConfig(): PublicKeyRing = PublicKeyRing(
+            buildMap {
+                if (BuildConfig.DEVICE_COMMAND_KEY_ID.isNotBlank() &&
+                    BuildConfig.DEVICE_COMMAND_PUBLIC_KEY_PEM.isNotBlank()
+                ) {
+                    put(BuildConfig.DEVICE_COMMAND_KEY_ID, BuildConfig.DEVICE_COMMAND_PUBLIC_KEY_PEM)
+                }
+                if (BuildConfig.DEVICE_COMMAND_PREVIOUS_KEY_ID.isNotBlank() &&
+                    BuildConfig.DEVICE_COMMAND_PREVIOUS_PUBLIC_KEY_PEM.isNotBlank()
+                ) {
+                    put(
+                        BuildConfig.DEVICE_COMMAND_PREVIOUS_KEY_ID,
+                        BuildConfig.DEVICE_COMMAND_PREVIOUS_PUBLIC_KEY_PEM
+                    )
+                }
+            }
+        )
+    }
+}
+
+/**
+ * Persistent replay protection store tracking BOTH IDs and nonces
+ * so used command IDs and offline release codes remain rejected after app restart and phone reboot.
+ */
+interface ReplayNonceStore {
+    fun hasCommand(commandId: String, nonce: String): Boolean
+    fun recordCommand(commandId: String, nonce: String)
+    fun hasOfflineToken(tokenId: String, nonce: String): Boolean
+    fun recordOfflineToken(tokenId: String, nonce: String)
+}
+
+class InMemoryReplayNonceStore(
+    private val commandIds: MutableSet<String> = mutableSetOf(),
+    private val commandNonces: MutableSet<String> = mutableSetOf(),
+    private val offlineTokenIds: MutableSet<String> = mutableSetOf(),
+    private val offlineTokenNonces: MutableSet<String> = mutableSetOf()
+) : ReplayNonceStore {
+    override fun hasCommand(commandId: String, nonce: String): Boolean =
+        commandIds.contains(commandId) || commandNonces.contains(nonce)
+
+    override fun recordCommand(commandId: String, nonce: String) {
+        commandIds.add(commandId)
+        commandNonces.add(nonce)
+    }
+
+    override fun hasOfflineToken(tokenId: String, nonce: String): Boolean =
+        offlineTokenIds.contains(tokenId) || offlineTokenNonces.contains(nonce)
+
+    override fun recordOfflineToken(tokenId: String, nonce: String) {
+        offlineTokenIds.add(tokenId)
+        offlineTokenNonces.add(nonce)
+    }
+}
+
+/**
+ * Atomic, fsynced file-backed replay store (safe for app restart and device reboot).
+ * Uses line-oriented format `CMD_ID:<id>`, `CMD_NONCE:<n>`, `TOK_ID:<id>`, `TOK_NONCE:<n>`.
+ */
+class FileReplayNonceStore(private val backingFile: File) : ReplayNonceStore {
+    private val commandIds = linkedSetOf<String>()
+    private val commandNonces = linkedSetOf<String>()
+    private val offlineTokenIds = linkedSetOf<String>()
+    private val offlineTokenNonces = linkedSetOf<String>()
+
+    init {
+        load()
+    }
+
+    private fun load() {
+        if (!backingFile.exists()) return
+        backingFile.readLines(StandardCharsets.UTF_8).forEach { line ->
+            when {
+                line.startsWith("CMD_ID:") -> commandIds.add(line.removePrefix("CMD_ID:"))
+                line.startsWith("CMD_NONCE:") -> commandNonces.add(line.removePrefix("CMD_NONCE:"))
+                line.startsWith("TOK_ID:") -> offlineTokenIds.add(line.removePrefix("TOK_ID:"))
+                line.startsWith("TOK_NONCE:") -> offlineTokenNonces.add(line.removePrefix("TOK_NONCE:"))
+            }
+        }
+    }
+
+    private fun persistAtomic() {
+        backingFile.parentFile?.mkdirs()
+        val tmpFile = File(backingFile.parentFile, "${backingFile.name}.tmp")
+        val content = buildString {
+            commandIds.forEach { append("CMD_ID:").append(it).append('\n') }
+            commandNonces.forEach { append("CMD_NONCE:").append(it).append('\n') }
+            offlineTokenIds.forEach { append("TOK_ID:").append(it).append('\n') }
+            offlineTokenNonces.forEach { append("TOK_NONCE:").append(it).append('\n') }
+        }
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(content.toByteArray(StandardCharsets.UTF_8))
+            fos.fd.sync()
+        }
+        Files.move(
+            tmpFile.toPath(),
+            backingFile.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE
+        )
+    }
+
+    @Synchronized
+    override fun hasCommand(commandId: String, nonce: String): Boolean =
+        commandIds.contains(commandId) || commandNonces.contains(nonce)
+
+    @Synchronized
+    override fun recordCommand(commandId: String, nonce: String) {
+        commandIds.add(commandId)
+        commandNonces.add(nonce)
+        persistAtomic()
+    }
+
+    @Synchronized
+    override fun hasOfflineToken(tokenId: String, nonce: String): Boolean =
+        offlineTokenIds.contains(tokenId) || offlineTokenNonces.contains(nonce)
+
+    @Synchronized
+    override fun recordOfflineToken(tokenId: String, nonce: String) {
+        offlineTokenIds.add(tokenId)
+        offlineTokenNonces.add(nonce)
+        persistAtomic()
+    }
+}
+
 sealed class CommandVerificationResult {
     data object Accepted : CommandVerificationResult()
     data class Rejected(val reason: String) : CommandVerificationResult()
@@ -129,16 +278,24 @@ sealed class CommandVerificationResult {
 
 /**
  * Device-side verifier for backend-signed financing control commands.
- * Enforces: device binding, nonce replay protection, expiry window,
- * asymmetric ECDSA P-256 public-key check, permanently-released guard, and
- * disable-only flag checks (never blocking UNLOCK/STOP_RING/RELEASE/STOP_LOCATION/CLEAR_FACTORY_RESET_BLOCK).
+ * Enforces: device binding, persistent commandId + nonce replay protection, expiry window,
+ * asymmetric ECDSA P-256 public-key ring check (never bypasses verification if key is missing/rotated),
+ * permanently-released guard, and disable-only flag checks.
  */
 class CommandVerifier(
     private val clock: ControlClock,
-    private val publicKeyPem: String,
+    private val publicKeyRing: PublicKeyRing,
     private val expectedDeviceId: String,
-    private val consumedNonces: MutableSet<String> = mutableSetOf()
+    private val replayStore: ReplayNonceStore = InMemoryReplayNonceStore()
 ) {
+    constructor(
+        clock: ControlClock,
+        publicKeyPem: String,
+        expectedDeviceId: String,
+        keyId: String = "test-k1",
+        replayStore: ReplayNonceStore = InMemoryReplayNonceStore()
+    ) : this(clock, PublicKeyRing.single(keyId, publicKeyPem), expectedDeviceId, replayStore)
+
     fun verify(
         cmd: SignedDeviceCommand,
         flags: EffectiveControlFlags,
@@ -147,7 +304,7 @@ class CommandVerifier(
         if (cmd.deviceId != expectedDeviceId) {
             return CommandVerificationResult.Rejected("WRONG_DEVICE")
         }
-        if (consumedNonces.contains(cmd.nonce)) {
+        if (replayStore.hasCommand(cmd.commandId, cmd.nonce)) {
             return CommandVerificationResult.Rejected("REPLAY_DETECTED")
         }
         val expiresAt = runCatching { Instant.parse(cmd.expiresAtIso) }.getOrNull()
@@ -155,7 +312,9 @@ class CommandVerifier(
         if (clock.now().isAfter(expiresAt)) {
             return CommandVerificationResult.Rejected("COMMAND_EXPIRED")
         }
-        if (!EcdsaCommandVerifier.verifyHex(publicKeyPem, cmd.canonicalPayload(), cmd.signatureHex)) {
+        val pubKeyPem = publicKeyRing.getPublicKeyPem(cmd.keyId)
+            ?: return CommandVerificationResult.Rejected("KEY_MISSING_OR_UNKNOWN")
+        if (!EcdsaCommandVerifier.verifyHex(pubKeyPem, cmd.canonicalPayload(), cmd.signatureHex)) {
             return CommandVerificationResult.Rejected("INVALID_SIGNATURE")
         }
         if (isPermanentlyReleased && !cmd.action.isUnblockableSafetyAction) {
@@ -164,22 +323,37 @@ class CommandVerifier(
         if (!flags.isActionPermitted(cmd.action)) {
             return CommandVerificationResult.Rejected("FLAG_DISABLED")
         }
-        consumedNonces.add(cmd.nonce)
+        replayStore.recordCommand(cmd.commandId, cmd.nonce)
         return CommandVerificationResult.Accepted
     }
 }
 
 /**
- * Verifies backend-signed offline release tokens using the pinned ECDSA P-256 public key.
- * Tokens are bound to agreementId + deviceId, expire cleanly, and are single-use.
+ * Verifies backend-signed offline release tokens using the pinned ECDSA P-256 public key ring.
+ * Tokens are bound to agreementId + deviceId, expire cleanly, and are persistently single-use.
  */
 class OfflineReleaseTokenVerifier(
     private val clock: ControlClock,
-    private val publicKeyPem: String,
+    private val publicKeyRing: PublicKeyRing,
     private val expectedDeviceId: String,
     private val expectedAgreementId: String,
-    private val consumedNonces: MutableSet<String> = mutableSetOf()
+    private val replayStore: ReplayNonceStore = InMemoryReplayNonceStore()
 ) {
+    constructor(
+        clock: ControlClock,
+        publicKeyPem: String,
+        expectedDeviceId: String,
+        expectedAgreementId: String,
+        keyId: String = "test-k1",
+        replayStore: ReplayNonceStore = InMemoryReplayNonceStore()
+    ) : this(
+        clock,
+        PublicKeyRing.single(keyId, publicKeyPem),
+        expectedDeviceId,
+        expectedAgreementId,
+        replayStore
+    )
+
     fun verify(token: OfflineReleaseToken): CommandVerificationResult {
         if (token.action != "RELEASE") {
             return CommandVerificationResult.Rejected("INVALID_ACTION")
@@ -190,7 +364,7 @@ class OfflineReleaseTokenVerifier(
         if (token.agreementId != expectedAgreementId) {
             return CommandVerificationResult.Rejected("WRONG_AGREEMENT")
         }
-        if (consumedNonces.contains(token.nonce)) {
+        if (replayStore.hasOfflineToken(token.tokenId, token.nonce)) {
             return CommandVerificationResult.Rejected("TOKEN_ALREADY_USED")
         }
         val expiresAt = runCatching { Instant.parse(token.expiresAtIso) }.getOrNull()
@@ -198,10 +372,12 @@ class OfflineReleaseTokenVerifier(
         if (clock.now().isAfter(expiresAt)) {
             return CommandVerificationResult.Rejected("TOKEN_EXPIRED")
         }
-        if (!EcdsaCommandVerifier.verifyHex(publicKeyPem, token.canonicalPayload(), token.signatureHex)) {
+        val pubKeyPem = publicKeyRing.getPublicKeyPem(token.keyId)
+            ?: return CommandVerificationResult.Rejected("KEY_MISSING_OR_UNKNOWN")
+        if (!EcdsaCommandVerifier.verifyHex(pubKeyPem, token.canonicalPayload(), token.signatureHex)) {
             return CommandVerificationResult.Rejected("INVALID_SIGNATURE")
         }
-        consumedNonces.add(token.nonce)
+        replayStore.recordOfflineToken(token.tokenId, token.nonce)
         return CommandVerificationResult.Accepted
     }
 }

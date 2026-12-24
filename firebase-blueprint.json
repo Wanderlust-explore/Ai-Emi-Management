@@ -1,0 +1,457 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user identity profile without privileged role grants.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 254 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "preferredLanguage": { "type": "string", "enum": ["en", "hi", "gu"] },
+        "themeMode": { "type": "string", "enum": ["SYSTEM", "LIGHT", "DARK"] },
+        "active": { "type": "boolean" },
+        "schemaVersion": { "type": "integer" }
+      },
+      "required": ["uid", "displayName", "preferredLanguage", "themeMode", "active", "schemaVersion"]
+    },
+    "TenantLink": {
+      "title": "TenantLink",
+      "description": "Server-maintained mapping from authenticated UID to authorized organization IDs.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "status": { "type": "string", "enum": ["ACTIVE", "REVOKED"] }
+      },
+      "required": ["organizationId", "status"]
+    },
+    "Organization": {
+      "title": "Organization",
+      "description": "Retailer tenant root managing financing agreements and staff memberships.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "maxLength": 120 },
+        "gstin": { "type": "string", "maxLength": 20 },
+        "supportPhone": { "type": "string", "maxLength": 20 },
+        "supportEmail": { "type": "string", "maxLength": 254 },
+        "status": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "schemaVersion": { "type": "integer" }
+      },
+      "required": ["organizationId", "name", "status", "schemaVersion"]
+    },
+    "Branch": {
+      "title": "Branch",
+      "description": "Physical store branch belonging to an organization.",
+      "type": "object",
+      "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "code": { "type": "string", "maxLength": 24 },
+        "address": { "type": "string", "maxLength": 300 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["branchId", "organizationId", "name", "code", "active"]
+    },
+    "StaffMembership": {
+      "title": "StaffMembership",
+      "description": "Authoritative tenant-scoped staff RBAC role and branch assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "role": {
+          "type": "string",
+          "enum": [
+            "PLATFORM_ADMIN",
+            "OWNER",
+            "BRANCH_MANAGER",
+            "SALES_EXECUTIVE",
+            "COLLECTION_EXECUTIVE",
+            "ACCOUNTANT",
+            "AUDITOR"
+          ]
+        },
+        "branchIds": { "type": "array" },
+        "status": { "type": "string", "enum": ["INVITED", "ACTIVE", "REVOKED"] },
+        "displayName": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["uid", "organizationId", "role", "status"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Retail financing customer PII record scoped to an organization.",
+      "type": "object",
+      "properties": {
+        "customerId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "email": { "type": "string", "maxLength": 254 },
+        "address": { "type": "string", "maxLength": 300 },
+        "linkedUserId": { "type": "string", "maxLength": 128 },
+        "totalOutstandingPaise": { "type": "integer" },
+        "activeAgreementCount": { "type": "integer" }
+      },
+      "required": ["customerId", "organizationId", "branchId", "fullName", "phone", "totalOutstandingPaise"]
+    },
+    "NotificationPreference": {
+      "title": "NotificationPreference",
+      "description": "User opt-in reminder preferences scoped to an organization.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "upcomingReminders": { "type": "boolean" },
+        "dueTodayReminders": { "type": "boolean" },
+        "overdueReminders": { "type": "boolean" },
+        "paymentConfirmations": { "type": "boolean" },
+        "disputeUpdates": { "type": "boolean" },
+        "lockScreenSafeMode": { "type": "boolean" },
+        "fcmTokenHash": { "type": "string", "maxLength": 128 }
+      },
+      "required": [
+        "uid",
+        "upcomingReminders",
+        "dueTodayReminders",
+        "overdueReminders",
+        "paymentConfirmations",
+        "disputeUpdates",
+        "lockScreenSafeMode"
+      ]
+    },
+    "SupportRequest": {
+      "title": "SupportRequest",
+      "description": "Customer or staff support ticket scoped to an organization.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "agreementId": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "category": {
+          "type": "string",
+          "enum": ["CONTACT_RETAILER", "PAYMENT_HELP", "BALANCE_QUERY", "ACCOUNT_RECOVERY", "GENERAL"]
+        },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["OPEN", "IN_PROGRESS", "RESOLVED"] }
+      },
+      "required": ["requestId", "organizationId", "createdByUid", "category", "subject", "description", "status"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Product catalog entry for financed devices.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 60 },
+        "brand": { "type": "string", "maxLength": 60 },
+        "modelName": { "type": "string", "maxLength": 120 },
+        "purchasePricePaise": { "type": "integer" },
+        "sellingPricePaise": { "type": "integer" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["productId", "organizationId", "category", "brand", "modelName", "sellingPricePaise", "active"]
+    },
+    "Device": {
+      "title": "Device",
+      "description": "Serialized inventory unit keyed by IMEI or serial number.",
+      "type": "object",
+      "properties": {
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "imei1": { "type": "string", "maxLength": 20 },
+        "imei2": { "type": "string", "maxLength": 20 },
+        "serialNumber": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["AVAILABLE", "RESERVED", "SOLD", "RETURNED"] }
+      },
+      "required": ["deviceId", "organizationId", "branchId", "productId", "status"]
+    },
+    "Agreement": {
+      "title": "Agreement",
+      "description": "Immutable-term EMI financing agreement with integer paise totals.",
+      "type": "object",
+      "properties": {
+        "agreementId": { "type": "string", "maxLength": 128 },
+        "agreementNumber": { "type": "string", "maxLength": 40 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "linkedUserId": { "type": "string", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "PENDING_ACCEPTANCE", "ACTIVE", "OVERDUE", "DISPUTED", "COMPLETED", "CANCELLED"]
+        },
+        "principalPaise": { "type": "integer" },
+        "downPaymentPaise": { "type": "integer" },
+        "interestPaise": { "type": "integer" },
+        "processingFeePaise": { "type": "integer" },
+        "totalRepaymentPaise": { "type": "integer" },
+        "totalPaidPaise": { "type": "integer" },
+        "outstandingPaise": { "type": "integer" }
+      },
+      "required": ["agreementId", "agreementNumber", "organizationId", "branchId", "customerId", "status", "principalPaise", "totalRepaymentPaise", "outstandingPaise"]
+    },
+    "Installment": {
+      "title": "Installment",
+      "description": "Scheduled installment belonging to an EMI agreement.",
+      "type": "object",
+      "properties": {
+        "installmentNumber": { "type": "integer" },
+        "dueDate": { "type": "string", "maxLength": 10 },
+        "amountDuePaise": { "type": "integer" },
+        "principalComponentPaise": { "type": "integer" },
+        "interestComponentPaise": { "type": "integer" },
+        "amountPaidPaise": { "type": "integer" },
+        "status": { "type": "string", "enum": ["PENDING", "PARTIAL", "PAID", "OVERDUE"] }
+      },
+      "required": ["installmentNumber", "dueDate", "amountDuePaise", "amountPaidPaise", "status"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Server-authoritative immutable payment record.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "agreementId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "amountPaise": { "type": "integer" },
+        "method": { "type": "string", "enum": ["CASH", "UPI_VERIFIED", "BANK_TRANSFER"] },
+        "status": { "type": "string", "enum": ["VERIFIED", "PENDING_VERIFICATION", "FAILED", "REVERSED"] },
+        "idempotencyKey": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["paymentId", "organizationId", "agreementId", "customerId", "amountPaise", "method", "status", "idempotencyKey"]
+    },
+    "DeviceControlRecord": {
+      "title": "DeviceControlRecord",
+      "description": "Server-authoritative device-financing restriction state machine record.",
+      "type": "object",
+      "properties": {
+        "agreementId": { "type": "string", "maxLength": 128 },
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "deviceId": { "type": "string", "maxLength": 128 },
+        "linkedUserId": { "type": "string", "maxLength": 128 },
+        "state": {
+          "type": "string",
+          "enum": ["ACTIVE", "REMINDER", "PARTIAL_RESTRICTED", "FULL_RESTRICTED", "RESTORING", "RELEASED"]
+        },
+        "dpd": { "type": "integer" },
+        "openDispute": { "type": "boolean" }
+      },
+      "required": ["agreementId", "organizationId", "deviceId", "state"]
+    },
+    "GenericTenantRecord": {
+      "title": "GenericTenantRecord",
+      "description": "Backend-managed organization-scoped operational, ledger, or audit record.",
+      "type": "object",
+      "properties": {
+        "organizationId": { "type": "string", "maxLength": 128 },
+        "linkedUserId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["organizationId"]
+    },
+    "HealthCheck": {
+      "title": "HealthCheck",
+      "description": "Non-sensitive connectivity probe document.",
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" }
+      }
+    }
+  },
+  "firestore": {
+    "/test/connection": {
+      "schema": { "$ref": "#/entities/HealthCheck" },
+      "description": "Connectivity verification probe path (no PII, non-writable)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile document isolated to owner."
+    },
+    "/user_links/{userId}/tenants/{orgId}": {
+      "schema": { "$ref": "#/entities/TenantLink" },
+      "description": "Customer tenant lookup index (Cloud Functions writable only)."
+    },
+    "/user_staff_links/{userId}/tenants/{orgId}": {
+      "schema": { "$ref": "#/entities/TenantLink" },
+      "description": "Staff tenant lookup index (Cloud Functions writable only)."
+    },
+    "/organizations/{orgId}": {
+      "schema": { "$ref": "#/entities/Organization" },
+      "description": "Retailer tenant root."
+    },
+    "/organizations/{orgId}/branches/{branchId}": {
+      "schema": { "$ref": "#/entities/Branch" },
+      "description": "Retailer branch."
+    },
+    "/organizations/{orgId}/staff_memberships/{uid}": {
+      "schema": { "$ref": "#/entities/StaffMembership" },
+      "description": "Staff RBAC membership."
+    },
+    "/organizations/{orgId}/roles/{roleId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Role permissions matrix."
+    },
+    "/organizations/{orgId}/shop_settings/{docId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Retailer branding, UPI & financing defaults."
+    },
+    "/organizations/{orgId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer directory (PII restricted to staff or linked customer)."
+    },
+    "/organizations/{orgId}/customer_consents/{consentId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Timestamped consent ledger."
+    },
+    "/organizations/{orgId}/customer_documents/{docId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Private Storage metadata refs."
+    },
+    "/organizations/{orgId}/guarantors/{guarantorId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Consent-bound guarantor profiles."
+    },
+    "/organizations/{orgId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Product catalog."
+    },
+    "/organizations/{orgId}/inventory/{inventoryId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Stock movement ledger."
+    },
+    "/organizations/{orgId}/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/Device" },
+      "description": "Serialized IMEI/serial units."
+    },
+    "/organizations/{orgId}/unique_reservations/{reservationKey}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Backend-only uniqueness reservation docs."
+    },
+    "/organizations/{orgId}/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Atomic sale record."
+    },
+    "/organizations/{orgId}/agreements/{agreementId}": {
+      "schema": { "$ref": "#/entities/Agreement" },
+      "description": "EMI agreement ledger."
+    },
+    "/organizations/{orgId}/agreements/{agreementId}/installments/{installmentId}": {
+      "schema": { "$ref": "#/entities/Installment" },
+      "description": "Installment schedule."
+    },
+    "/organizations/{orgId}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Authoritative payments."
+    },
+    "/organizations/{orgId}/payment_allocations/{allocationId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Allocation links from payments to installments."
+    },
+    "/organizations/{orgId}/payment_reversals/{reversalId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Immutable payment reversal records."
+    },
+    "/organizations/{orgId}/receipts/{receiptId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Receipt metadata and private PDF path."
+    },
+    "/organizations/{orgId}/daily_collection_summaries/{dateKey}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Server-maintained daily KPI rollups."
+    },
+    "/organizations/{orgId}/disputes/{disputeId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Customer disputes and resolution history."
+    },
+    "/organizations/{orgId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Notification dispatch history."
+    },
+    "/organizations/{orgId}/notification_preferences/{uid}": {
+      "schema": { "$ref": "#/entities/NotificationPreference" },
+      "description": "User notification opt-in preferences."
+    },
+    "/organizations/{orgId}/support_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/SupportRequest" },
+      "description": "Customer support tickets."
+    },
+    "/organizations/{orgId}/financing_provider_records/{recordId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Modular provider status records (SIMULATED_ONLY)."
+    },
+    "/organizations/{orgId}/customer_invitations/{inviteHash}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Backend-only hashed customer onboarding invitations."
+    },
+    "/organizations/{orgId}/invitation_rate_limits/{bucketId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Backend-only customer invitation rate-limit buckets."
+    },
+    "/organizations/{orgId}/staff_invitations/{inviteHash}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Backend-only hashed staff invitations."
+    },
+    "/organizations/{orgId}/staff_invitation_rate_limits/{bucketId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Backend-only staff invitation rate-limit buckets."
+    },
+    "/organizations/{orgId}/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Append-only financial & security audit log."
+    },
+    "/organizations/{orgId}/device_compatibility_registry/{entryId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Manufacturer & firmware compatibility test registry."
+    },
+    "/organizations/{orgId}/device_control_records/{agreementId}": {
+      "schema": { "$ref": "#/entities/DeviceControlRecord" },
+      "description": "Device-financing restriction state machine record (backend-writable only)."
+    },
+    "/organizations/{orgId}/state_transition_logs/{logId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Append-only device state transition audit log."
+    },
+    "/organizations/{orgId}/device_commands/{commandId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Signed ECDSA P-256 device commands (strictly backend-only)."
+    },
+    "/organizations/{orgId}/offline_release_tokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Single-use offline release tokens (strictly backend-only)."
+    },
+    "/organizations/{orgId}/device_location_samples/{sampleId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Consent-gated device location samples (strictly backend-only; audited Cloud Function read)."
+    },
+    "/organizations/{orgId}/device_health_snapshots/{deviceId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Latest device health heartbeat & permission snapshot."
+    },
+    "/organizations/{orgId}/full_restriction_approvals/{requestId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Two-person full restriction approval requests."
+    },
+    "/organizations/{orgId}/device_notices/{noticeId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Required overdue and restriction notices with delivery status."
+    },
+    "/organizations/{orgId}/device_admin_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Relocation, SLA breach, and failed-command alerts for approvers/admins."
+    },
+    "/organizations/{orgId}/ring_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/GenericTenantRecord" },
+      "description": "Customer-requested ring start/stop audit trail."
+    }
+  }
+}

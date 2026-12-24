@@ -1,0 +1,551 @@
+rules_version = '2';
+
+// EMIGuard Multi-Tenant Zero-Trust Firestore Security Rules
+// Financial ledger mutations (sales, agreements, installments, payments, reversals,
+// receipts, unique reservations, daily summaries, invitations, audit logs) and all
+// device-financing control state mutations are STRICTLY write-denied for all client
+// SDKs and execute ONLY via trusted Cloud Functions.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedIdentity() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        (request.auth.token.phone_number is string && request.auth.token.phone_number.size() >= 10)
+      );
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'msms5476mm@gmail.com';
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function membershipPath(orgId) {
+      return /databases/$(database)/documents/organizations/$(orgId)/staff_memberships/$(request.auth.uid);
+    }
+
+    function isActiveStaff(orgId) {
+      return isVerifiedIdentity()
+        && exists(membershipPath(orgId))
+        && get(membershipPath(orgId)).data.status == 'ACTIVE';
+    }
+
+    function staffRole(orgId) {
+      return get(membershipPath(orgId)).data.role;
+    }
+
+    function hasAnyRole(orgId, allowedRoles) {
+      return isActiveStaff(orgId) && staffRole(orgId) in allowedRoles;
+    }
+
+    function isOrgOwnerOrAdmin(orgId) {
+      return hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER']) || isBootstrappedAdmin();
+    }
+
+    function isBranchManagerOrAbove(orgId) {
+      return hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER']) || isBootstrappedAdmin();
+    }
+
+    function isSelfCustomerDoc(data) {
+      return isSignedIn() && data.linkedUserId is string && data.linkedUserId == request.auth.uid;
+    }
+
+    function isGuarantorForAgreement(data) {
+      return isSignedIn()
+        && data.guarantorUserIds is list
+        && data.guarantorUserIds.size() <= 5
+        && request.auth.uid in data.guarantorUserIds;
+    }
+
+    // --- Validation Blueprints (No existing() or diff() inside helpers) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'preferredLanguage', 'themeMode', 'active', 'schemaVersion', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'phone', 'preferredLanguage', 'themeMode', 'active', 'schemaVersion', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid == userId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('email' in data) || (data.email is string && data.email.size() <= 254))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 20))
+        && data.preferredLanguage in ['en', 'hi', 'gu']
+        && data.themeMode in ['SYSTEM', 'LIGHT', 'DARK']
+        && data.active is bool
+        && data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 10
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidNotificationPrefs(data, uid) {
+      return data.keys().hasAll(['uid', 'upcomingReminders', 'dueTodayReminders', 'overdueReminders', 'paymentConfirmations', 'disputeUpdates', 'lockScreenSafeMode', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'upcomingReminders', 'dueTodayReminders', 'overdueReminders', 'paymentConfirmations', 'disputeUpdates', 'lockScreenSafeMode', 'fcmTokenHash', 'updatedAt'])
+        && data.uid is string && data.uid == uid
+        && data.upcomingReminders is bool
+        && data.dueTodayReminders is bool
+        && data.overdueReminders is bool
+        && data.paymentConfirmations is bool
+        && data.disputeUpdates is bool
+        && data.lockScreenSafeMode is bool
+        && (!('fcmTokenHash' in data) || (data.fcmTokenHash is string && data.fcmTokenHash.size() <= 128))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidSupportRequestCreate(data, orgId, requestId) {
+      return data.keys().hasAll(['requestId', 'organizationId', 'createdByUid', 'category', 'subject', 'description', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['requestId', 'organizationId', 'customerId', 'agreementId', 'createdByUid', 'category', 'subject', 'description', 'status', 'createdAt', 'updatedAt'])
+        && data.requestId is string && data.requestId == requestId
+        && data.organizationId is string && data.organizationId == orgId
+        && (!('customerId' in data) || isValidId(data.customerId))
+        && (!('agreementId' in data) || isValidId(data.agreementId))
+        && data.createdByUid is string && data.createdByUid == request.auth.uid
+        && data.category in ['CONTACT_RETAILER', 'PAYMENT_HELP', 'BALANCE_QUERY', 'ACCOUNT_RECOVERY', 'GENERAL']
+        && data.subject is string && data.subject.size() >= 3 && data.subject.size() <= 120
+        && data.description is string && data.description.size() >= 5 && data.description.size() <= 2000
+        && data.status == 'OPEN'
+        && data.createdAt == request.time
+        && data.updatedAt == request.time;
+    }
+
+    // --- Connectivity Probe (non-sensitive, non-writable) ---
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, write: if false;
+    }
+
+    // --- User Profiles (NO self-assigned roles allowed) ---
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isBootstrappedAdmin());
+      allow list: if false;
+      allow create: if isVerifiedIdentity()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().active == true;
+      allow update: if isVerifiedIdentity()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().active == existing().active
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLanguage', 'themeMode', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // User lookup index mapping linked customer uid -> allowed orgIds (written only by Cloud Functions)
+    match /user_links/{userId}/tenants/{orgId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(orgId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    // Staff lookup index mapping staff uid -> authorized orgIds (written only by Cloud Functions)
+    match /user_staff_links/{userId}/tenants/{orgId} {
+      allow get: if isSignedIn() && isValidId(userId) && isValidId(orgId) && request.auth.uid == userId;
+      allow list: if isSignedIn() && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    // --- Organization Tenant Scope ---
+    match /organizations/{orgId} {
+      allow get: if isValidId(orgId) && (isActiveStaff(orgId) || isBootstrappedAdmin());
+      allow list: if false;
+      allow write: if false; // Managed via trusted Cloud Functions
+
+      match /branches/{branchId} {
+        allow get: if isValidId(branchId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /staff_memberships/{uid} {
+        allow get: if isValidId(uid) && (
+          (isSignedIn() && request.auth.uid == uid) ||
+          isBranchManagerOrAbove(orgId)
+        );
+        allow list: if isBranchManagerOrAbove(orgId) && resource.data.organizationId == orgId;
+        allow write: if false; // Role grants & revocations MUST run in Cloud Functions
+      }
+
+      match /roles/{roleId} {
+        allow get: if isValidId(roleId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /shop_settings/{docId} {
+        allow get: if isValidId(docId) && (
+          isActiveStaff(orgId) ||
+          (docId == 'public' && isSignedIn() && exists(/databases/$(database)/documents/user_links/$(request.auth.uid)/tenants/$(orgId)))
+        );
+        allow list: if false;
+        allow write: if false;
+      }
+
+      // Customers (PII strictly restricted to authorized staff or self)
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /customer_consents/{consentId} {
+        allow get: if isValidId(consentId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /customer_documents/{docId} {
+        allow get: if isValidId(docId) && (
+          hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'SALES_EXECUTIVE', 'ACCOUNTANT', 'AUDITOR']) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'SALES_EXECUTIVE', 'ACCOUNTANT', 'AUDITOR']) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /guarantors/{guarantorId} {
+        allow get: if isValidId(guarantorId) && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      // Catalog & Inventory
+      match /products/{productId} {
+        allow get: if isValidId(productId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /inventory/{inventoryId} {
+        allow get: if isValidId(inventoryId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /devices/{deviceId} {
+        allow get: if isValidId(deviceId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      // Deterministic uniqueness reservations — backend-only
+      match /unique_reservations/{reservationKey} {
+        allow read, write: if false;
+      }
+
+      // Financial Core (READ-only to authorized parties, WRITE-denied to all clients)
+      match /sales/{saleId} {
+        allow get: if isValidId(saleId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /agreements/{agreementId} {
+        allow get: if isValidId(agreementId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data) ||
+          isGuarantorForAgreement(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+
+        match /installments/{installmentId} {
+          allow get: if isValidId(installmentId) && (
+            isActiveStaff(orgId) ||
+            (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+          );
+          allow list: if resource.data.organizationId == orgId && (
+            isActiveStaff(orgId) ||
+            (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+          );
+          allow write: if false;
+        }
+      }
+
+      match /payments/{paymentId} {
+        allow get: if isValidId(paymentId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /payment_allocations/{allocationId} {
+        allow get: if isValidId(allocationId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /payment_reversals/{reversalId} {
+        allow get: if isValidId(reversalId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /receipts/{receiptId} {
+        allow get: if isValidId(receiptId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /daily_collection_summaries/{dateKey} {
+        allow get: if isValidId(dateKey) && hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'ACCOUNTANT', 'AUDITOR']);
+        allow list: if hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'ACCOUNTANT', 'AUDITOR'])
+          && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /disputes/{disputeId} {
+        allow get: if isValidId(disputeId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false; // Created/resolved via Cloud Functions with audit logging
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isValidId(notificationId) && (
+          isOrgOwnerOrAdmin(orgId) ||
+          (isSignedIn() && resource.data.recipientUid == request.auth.uid)
+        );
+        allow list: if resource.data.organizationId == orgId && isSignedIn() && (
+          resource.data.recipientUid == request.auth.uid || isOrgOwnerOrAdmin(orgId)
+        );
+        allow write: if false;
+      }
+
+      match /notification_preferences/{uid} {
+        allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+        allow create: if isVerifiedIdentity()
+          && isValidId(uid)
+          && request.auth.uid == uid
+          && isValidNotificationPrefs(incoming(), uid);
+        allow update: if isVerifiedIdentity()
+          && isValidId(uid)
+          && request.auth.uid == uid
+          && isValidNotificationPrefs(incoming(), uid)
+          && incoming().uid == existing().uid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'upcomingReminders',
+            'dueTodayReminders',
+            'overdueReminders',
+            'paymentConfirmations',
+            'disputeUpdates',
+            'lockScreenSafeMode',
+            'fcmTokenHash',
+            'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /support_requests/{requestId} {
+        allow get: if isValidId(requestId) && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.createdByUid == request.auth.uid)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.createdByUid == request.auth.uid)
+        );
+        allow create: if isVerifiedIdentity()
+          && isValidId(requestId)
+          && isValidSupportRequestCreate(incoming(), orgId, requestId)
+          && (
+            isActiveStaff(orgId) ||
+            exists(/databases/$(database)/documents/user_links/$(request.auth.uid)/tenants/$(orgId))
+          );
+        allow update, delete: if false;
+      }
+
+      match /financing_provider_records/{recordId} {
+        allow get: if isValidId(recordId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      // Hashed invitation tokens & rate-limit buckets — strictly backend-only
+      match /customer_invitations/{inviteHash} {
+        allow read, write: if false;
+      }
+
+      match /invitation_rate_limits/{bucketId} {
+        allow read, write: if false;
+      }
+
+      match /staff_invitations/{inviteHash} {
+        allow read, write: if false;
+      }
+
+      match /staff_invitation_rate_limits/{bucketId} {
+        allow read, write: if false;
+      }
+
+      // Append-only audit logs — readable by Owner/Admin/BranchMgr/Auditor, NEVER client-writable
+      match /audit_logs/{logId} {
+        allow get: if isValidId(logId) && (
+          hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'AUDITOR']) ||
+          isBootstrappedAdmin()
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'AUDITOR']) ||
+          isBootstrappedAdmin()
+        );
+        allow write: if false;
+      }
+
+      // Manufacturer compatibility registry — staff read-only
+      match /device_compatibility_registry/{entryId} {
+        allow get: if isValidId(entryId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      // Device-financing control state machine — strictly backend-writable only
+      match /device_control_records/{agreementId} {
+        allow get: if isValidId(agreementId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /state_transition_logs/{logId} {
+        allow get: if isValidId(logId) && (
+          hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'AUDITOR']) ||
+          isBootstrappedAdmin()
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'AUDITOR']) ||
+          isBootstrappedAdmin()
+        );
+        allow write: if false;
+      }
+
+      // Signed commands, offline release tokens, and raw location samples — strictly backend-only
+      match /device_commands/{commandId} {
+        allow read, write: if false;
+      }
+
+      match /offline_release_tokens/{tokenId} {
+        allow read, write: if false;
+      }
+
+      match /device_location_samples/{sampleId} {
+        allow read, write: if false;
+      }
+
+      match /device_health_snapshots/{deviceId} {
+        allow get: if isValidId(deviceId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /full_restriction_approvals/{requestId} {
+        allow get: if isValidId(requestId) && isBranchManagerOrAbove(orgId);
+        allow list: if isBranchManagerOrAbove(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /device_notices/{noticeId} {
+        allow get: if isValidId(noticeId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /device_admin_alerts/{alertId} {
+        allow get: if isValidId(alertId) && isBranchManagerOrAbove(orgId);
+        allow list: if isBranchManagerOrAbove(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /ring_audit_logs/{logId} {
+        allow get: if isValidId(logId) && (
+          isBranchManagerOrAbove(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isBranchManagerOrAbove(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+    }
+  }
+}

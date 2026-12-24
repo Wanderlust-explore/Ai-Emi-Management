@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ArrowUpRight, Check, Copy, ShieldCheck, Smartphone, Terminal } from 'lucide-react';
+import { AdminPortal } from './components/AdminPortal';
 
 type OnboardingFlowKey = 'owner' | 'staff' | 'customer';
 
@@ -136,16 +137,22 @@ const CONFIG_STATUS = [
     note: 'Global default-deny · hashed invites & rate-limit buckets blocked',
   },
   {
-    item: 'Device Restrictions Kill Switch',
-    location: 'REAL_RESTRICTIONS_ENABLED',
-    state: 'Disabled (false)',
-    note: 'Simulated provider only pending authorized DLC partner agreement',
+    item: 'Command & Token Signing',
+    location: 'functions/src/deviceControlEngine.ts',
+    state: 'ECDSA P-256',
+    note: 'Private key server-side only; verify-only public key ring in Kotlin',
   },
   {
-    item: 'APK Build Pipeline',
-    location: '.github/workflows/android-build.yml',
-    state: 'Remote CI',
-    note: 'Demo, Dev, and conditional Staging APKs built via GitHub Actions',
+    item: 'Device Restrictions Kill Switch',
+    location: 'shared/device-restriction-config.json',
+    state: 'Disabled (false)',
+    note: 'All 7 flags false; simulated provider only pending partner authorization',
+  },
+  {
+    item: 'Gradle Wrapper JAR',
+    location: 'gradle/wrapper/gradle-wrapper.jar',
+    state: 'Verified SHA-256',
+    note: 'Gradle 8.11.1 wrapper added; Android/APK build runs in GitHub Actions',
   },
 ];
 
@@ -212,8 +219,13 @@ function CustomerIconMark() {
 export default function App() {
   const [activeFlow, setActiveFlow] = useState<OnboardingFlowKey>('owner');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showAdmin, setShowAdmin] = useState(false);
 
   const flow = ONBOARDING_FLOWS[activeFlow];
+
+  if (showAdmin) {
+    return <AdminPortal onExit={() => setShowAdmin(false)} />;
+  }
 
   const handleCopy = async (key: string, text: string) => {
     try {
@@ -252,12 +264,13 @@ export default function App() {
             </a>
           </nav>
 
-          <a
-            href="#install"
-            className="rounded-lg bg-[#E65100] px-4 py-2 text-sm font-medium text-white hover:bg-[#CC4700] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E65100]"
+          <button
+            type="button"
+            onClick={() => setShowAdmin(true)}
+            className="rounded-lg bg-[#E65100] px-4 py-2 text-sm font-medium text-white hover:bg-[#CC4700] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E65100]"
           >
-            Setup Guide
-          </a>
+            Admin Console
+          </button>
         </div>
       </header>
 

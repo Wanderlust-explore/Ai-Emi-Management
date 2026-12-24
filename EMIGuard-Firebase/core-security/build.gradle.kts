@@ -87,6 +87,20 @@ android {
             (restrictionPolicy["emergencyAccessAlwaysAllowed"] as Boolean).toString()
         )
         buildConfigField("String", "PROVIDER_MODE", "\"$providerModeConfig\"")
+
+        // Verify-only ECDSA P-256 public key ring (NEVER place a private key here).
+        // Both app-admin and app-customer receive these fields via :core-security.
+        fun publicKeyProp(name: String): String =
+            ((findProperty(name) as String?) ?: System.getenv(name) ?: "")
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", "")
+                .replace("\n", "\\n")
+
+        buildConfigField("String", "DEVICE_COMMAND_KEY_ID", "\"${publicKeyProp("DEVICE_COMMAND_KEY_ID")}\"")
+        buildConfigField("String", "DEVICE_COMMAND_PUBLIC_KEY_PEM", "\"${publicKeyProp("DEVICE_COMMAND_PUBLIC_KEY_PEM")}\"")
+        buildConfigField("String", "DEVICE_COMMAND_PREVIOUS_KEY_ID", "\"${publicKeyProp("DEVICE_COMMAND_PREVIOUS_KEY_ID")}\"")
+        buildConfigField("String", "DEVICE_COMMAND_PREVIOUS_PUBLIC_KEY_PEM", "\"${publicKeyProp("DEVICE_COMMAND_PREVIOUS_PUBLIC_KEY_PEM")}\"")
     }
     buildFeatures {
         buildConfig = true

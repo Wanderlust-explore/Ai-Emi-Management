@@ -6,6 +6,8 @@ import {
   generateKeyPairSync,
   randomBytes,
 } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import {
   computeRequiredLiftActions,
   isCommandActionPermittedByFlags,
@@ -326,6 +328,153 @@ export function verifyEcdsaSignature(
   }
 }
 
+/**
+ * Verify-only public key ring supporting zero-downtime key rotation.
+ * Apps pin ONLY public keys (never private keys).
+ */
+export class PublicKeyRing {
+  private readonly keys = new Map<string, string>();
+  public activeKeyId: string;
+
+  constructor(initialKeys: Record<string, string> = {}, activeKeyId = '') {
+    this.activeKeyId = activeKeyId;
+    for (const [id, pem] of Object.entries(initialKeys)) {
+      if (id.trim() && pem.trim()) this.keys.set(id, pem);
+    }
+  }
+
+  hasAnyKey(): boolean {
+    return this.keys.size > 0;
+  }
+
+  getPublicKey(keyId: string): string | null {
+    if (!keyId) return null;
+    return this.keys.get(keyId) ?? null;
+  }
+
+  addKey(keyId: string, publicKeyPem: string, makeActive = false): void {
+    if (!keyId.trim() || !publicKeyPem.trim()) {
+      throw new DomainError('invalid-argument', 'keyId and publicKeyPem are required');
+    }
+    this.keys.set(keyId, publicKeyPem);
+    if (makeActive) this.activeKeyId = keyId;
+  }
+
+  retireKey(keyId: string): void {
+    this.keys.delete(keyId);
+    if (this.activeKeyId === keyId) {
+      this.activeKeyId = [...this.keys.keys()][0] ?? '';
+    }
+  }
+}
+
+/**
+ * Persistent replay protection store tracking BOTH IDs and nonces
+ * so used commands and offline release tokens remain rejected across restarts and reboots.
+ */
+export interface ReplayStateSnapshot {
+  commandIds: string[];
+  commandNonces: string[];
+  offlineTokenIds: string[];
+  offlineTokenNonces: string[];
+}
+
+export interface ReplayNonceStore {
+  hasCommand(commandId: string, nonce: string): boolean;
+  recordCommand(commandId: string, nonce: string): void;
+  hasOfflineToken(tokenId: string, nonce: string): boolean;
+  recordOfflineToken(tokenId: string, nonce: string): void;
+  snapshot(): ReplayStateSnapshot;
+}
+
+export class InMemoryReplayNonceStore implements ReplayNonceStore {
+  private readonly commandIds = new Set<string>();
+  private readonly commandNonces = new Set<string>();
+  private readonly offlineTokenIds = new Set<string>();
+  private readonly offlineTokenNonces = new Set<string>();
+
+  hasCommand(commandId: string, nonce: string): boolean {
+    return this.commandIds.has(commandId) || this.commandNonces.has(nonce);
+  }
+  recordCommand(commandId: string, nonce: string): void {
+    this.commandIds.add(commandId);
+    this.commandNonces.add(nonce);
+  }
+  hasOfflineToken(tokenId: string, nonce: string): boolean {
+    return this.offlineTokenIds.has(tokenId) || this.offlineTokenNonces.has(nonce);
+  }
+  recordOfflineToken(tokenId: string, nonce: string): void {
+    this.offlineTokenIds.add(tokenId);
+    this.offlineTokenNonces.add(nonce);
+  }
+  snapshot(): ReplayStateSnapshot {
+    return {
+      commandIds: [...this.commandIds],
+      commandNonces: [...this.commandNonces],
+      offlineTokenIds: [...this.offlineTokenIds],
+      offlineTokenNonces: [...this.offlineTokenNonces],
+    };
+  }
+}
+
+export class FileReplayNonceStore implements ReplayNonceStore {
+  private readonly commandIds = new Set<string>();
+  private readonly commandNonces = new Set<string>();
+  private readonly offlineTokenIds = new Set<string>();
+  private readonly offlineTokenNonces = new Set<string>();
+
+  constructor(private readonly filePath: string) {
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    if (!fs.existsSync(this.filePath)) return;
+    const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as Partial<ReplayStateSnapshot>;
+    for (const id of raw.commandIds ?? []) this.commandIds.add(id);
+    for (const n of raw.commandNonces ?? []) this.commandNonces.add(n);
+    for (const id of raw.offlineTokenIds ?? []) this.offlineTokenIds.add(id);
+    for (const n of raw.offlineTokenNonces ?? []) this.offlineTokenNonces.add(n);
+  }
+
+  private persistAtomic(): void {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    const tmpPath = `${this.filePath}.tmp`;
+    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    try {
+      fs.writeFileSync(fd, JSON.stringify(this.snapshot()), 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmpPath, this.filePath);
+  }
+
+  hasCommand(commandId: string, nonce: string): boolean {
+    return this.commandIds.has(commandId) || this.commandNonces.has(nonce);
+  }
+  recordCommand(commandId: string, nonce: string): void {
+    this.commandIds.add(commandId);
+    this.commandNonces.add(nonce);
+    this.persistAtomic();
+  }
+  hasOfflineToken(tokenId: string, nonce: string): boolean {
+    return this.offlineTokenIds.has(tokenId) || this.offlineTokenNonces.has(nonce);
+  }
+  recordOfflineToken(tokenId: string, nonce: string): void {
+    this.offlineTokenIds.add(tokenId);
+    this.offlineTokenNonces.add(nonce);
+    this.persistAtomic();
+  }
+  snapshot(): ReplayStateSnapshot {
+    return {
+      commandIds: [...this.commandIds],
+      commandNonces: [...this.commandNonces],
+      offlineTokenIds: [...this.offlineTokenIds],
+      offlineTokenNonces: [...this.offlineTokenNonces],
+    };
+  }
+}
+
 function canonicalCommandPayload(cmd: Omit<SignedDeviceCommand, 'signature' | 'status' | 'attempts' | 'lastError' | 'executedAt'>): string {
   return [
     cmd.commandId,
@@ -380,24 +529,25 @@ export class DeviceControlEngine {
   private readonly notices: NoticeRecord[] = [];
   private readonly approvals = new Map<string, FullRestrictionApproval>();
   private readonly commands = new Map<string, SignedDeviceCommand>();
-  private readonly consumedNonces = new Set<string>();
   private readonly healthSnapshots = new Map<string, DeviceHealthSnapshot>();
   private readonly locationSamples: LocationSample[] = [];
   private readonly anchorLocations = new Map<string, { latitude: number; longitude: number }>();
   private readonly adminAlerts: AdminAlertRecord[] = [];
   private readonly ringLogs: RingAuditLog[] = [];
   private readonly offlineTokens = new Map<string, OfflineReleaseToken>();
-  private readonly consumedOfflineNonces = new Set<string>();
+  private readonly replayStore: ReplayNonceStore;
+  public readonly publicKeyRing: PublicKeyRing;
   private counter = 0;
 
-  private readonly privateKeyPem: string;
-  public readonly publicKeyPem: string;
+  private privateKeyPem: string;
+  public publicKeyPem: string;
 
   constructor(
     private readonly clock: ClockSource,
     keyPair: DeviceCommandKeyPair,
-    private readonly keyId: string = 'ecdsa-p256-v1',
-    private config: SharedDeviceRestrictionConfig = resolveDeviceRestrictionConfig()
+    private keyId: string = 'ecdsa-p256-v1',
+    private config: SharedDeviceRestrictionConfig = resolveDeviceRestrictionConfig(),
+    options?: { replayStore?: ReplayNonceStore; publicKeyRing?: PublicKeyRing }
   ) {
     if (!keyPair?.privateKeyPem || !keyPair?.publicKeyPem) {
       throw new DomainError(
@@ -415,6 +565,25 @@ export class DeviceControlEngine {
     }
     this.privateKeyPem = keyPair.privateKeyPem;
     this.publicKeyPem = keyPair.publicKeyPem;
+    this.replayStore = options?.replayStore ?? new InMemoryReplayNonceStore();
+    this.publicKeyRing =
+      options?.publicKeyRing ?? new PublicKeyRing({ [keyId]: keyPair.publicKeyPem }, keyId);
+  }
+
+  rotateSigningKey(newKeyPair: DeviceCommandKeyPair, newKeyId: string, keepPrevious = true): void {
+    const priv = createPrivateKey({ key: newKeyPair.privateKeyPem, format: 'pem' });
+    const pub = createPublicKey({ key: newKeyPair.publicKeyPem, format: 'pem' });
+    if (priv.asymmetricKeyType !== 'ec' || pub.asymmetricKeyType !== 'ec') {
+      throw new DomainError('invalid-argument', 'Rotated signing keys must be ECDSA P-256 keys');
+    }
+    const oldKeyId = this.keyId;
+    this.privateKeyPem = newKeyPair.privateKeyPem;
+    this.publicKeyPem = newKeyPair.publicKeyPem;
+    this.keyId = newKeyId;
+    this.publicKeyRing.addKey(newKeyId, newKeyPair.publicKeyPem, true);
+    if (!keepPrevious && oldKeyId !== newKeyId) {
+      this.publicKeyRing.retireKey(oldKeyId);
+    }
   }
 
   private nextId(prefix: string): string {
@@ -1000,20 +1169,25 @@ export class DeviceControlEngine {
     return { record: { ...rec }, command: cmd };
   }
 
-  confirmRestoration(agreementId: string): DeviceControlRecord {
+  confirmRestoration(agreementId: string, principalPaise?: number): DeviceControlRecord {
     const rec = this.getRecordOrThrow(agreementId);
     const now = this.clock.now();
     rec.restoreConfirmedAt = now.toISOString();
     if (rec.restoreDeadlineIso && now.getTime() > Date.parse(rec.restoreDeadlineIso)) {
       const delayedMs = now.getTime() - Date.parse(rec.restoreDeadlineIso);
       const delayedHours = Math.ceil(delayedMs / (60 * 60_000));
-      rec.estimatedCompensationRupees = delayedHours * 250;
+      const uncappedRupees = delayedHours * 250;
+      const capRupees =
+        typeof principalPaise === 'number' && Number.isFinite(principalPaise) && principalPaise > 0
+          ? Math.floor(principalPaise / 100)
+          : uncappedRupees;
+      rec.estimatedCompensationRupees = Math.min(uncappedRupees, capRupees);
       this.adminAlerts.push({
         alertId: this.nextId('alt'),
         agreementId: rec.agreementId,
         deviceId: rec.deviceId,
         type: 'RESTORE_SLA_BREACH',
-        message: `1-hour restore SLA breached by ${delayedHours}h (estimated ₹${rec.estimatedCompensationRupees} liability)`,
+        message: `1-hour restore SLA breached by ${delayedHours}h (estimated ₹${rec.estimatedCompensationRupees} liability${capRupees < uncappedRupees ? ', capped at loan principal' : ''})`,
         distanceMeters: null,
         autoLockTriggered: false,
         createdAt: now.toISOString(),
@@ -1366,7 +1540,8 @@ export class DeviceControlEngine {
 
   redeemOfflineReleaseToken(
     deviceId: string,
-    token: OfflineReleaseToken
+    token: OfflineReleaseToken,
+    overrideKeyRing?: PublicKeyRing
   ): DeviceControlRecord {
     if (token.deviceId !== deviceId) {
       throw new DomainError('permission-denied', 'Offline release token does not match this device');
@@ -1374,18 +1549,23 @@ export class DeviceControlEngine {
     if (this.clock.now().toISOString() > token.expiresAt) {
       throw new DomainError('failed-precondition', 'Offline release token expired');
     }
-    if (this.consumedOfflineNonces.has(token.nonce)) {
+    if (this.replayStore.hasOfflineToken(token.tokenId, token.nonce)) {
       throw new DomainError('already-exists', 'Offline release token already used (replay blocked)');
     }
+    const ring = overrideKeyRing ?? this.publicKeyRing;
+    const pubKey = ring.getPublicKey(token.keyId);
+    if (!pubKey) {
+      throw new DomainError('permission-denied', 'KEY_MISSING_OR_UNKNOWN: public key not configured or retired');
+    }
     const ok = verifyEcdsaSignature(
-      this.publicKeyPem,
+      pubKey,
       canonicalOfflineTokenPayload(token),
       token.signature
     );
     if (!ok) {
       throw new DomainError('permission-denied', 'Invalid offline release token signature');
     }
-    this.consumedOfflineNonces.add(token.nonce);
+    this.replayStore.recordOfflineToken(token.tokenId, token.nonce);
     const stored = this.offlineTokens.get(token.tokenId);
     if (stored) stored.redeemedAt = this.clock.nowIso();
 
@@ -1414,19 +1594,25 @@ export class DeviceControlEngine {
   verifyAndDeliverCommand(
     deviceId: string,
     cmd: SignedDeviceCommand,
-    provider: DeviceControlProviderAdapter
+    provider: DeviceControlProviderAdapter,
+    overrideKeyRing?: PublicKeyRing
   ): { accepted: boolean; reason?: string } {
     if (cmd.deviceId !== deviceId) {
       return { accepted: false, reason: 'WRONG_DEVICE' };
     }
-    if (this.consumedNonces.has(cmd.nonce)) {
+    if (this.replayStore.hasCommand(cmd.commandId, cmd.nonce)) {
       return { accepted: false, reason: 'REPLAY_DETECTED' };
     }
     if (this.clock.now().toISOString() > cmd.expiresAt) {
       cmd.status = 'EXPIRED';
       return { accepted: false, reason: 'COMMAND_EXPIRED' };
     }
-    const sigOk = verifyEcdsaSignature(this.publicKeyPem, canonicalCommandPayload(cmd), cmd.signature);
+    const ring = overrideKeyRing ?? this.publicKeyRing;
+    const pubKey = ring.getPublicKey(cmd.keyId);
+    if (!pubKey) {
+      return { accepted: false, reason: 'KEY_MISSING_OR_UNKNOWN' };
+    }
+    const sigOk = verifyEcdsaSignature(pubKey, canonicalCommandPayload(cmd), cmd.signature);
     if (!sigOk) {
       return { accepted: false, reason: 'INVALID_SIGNATURE' };
     }
@@ -1447,7 +1633,7 @@ export class DeviceControlEngine {
       cmd.lastError = outcome.error ?? 'Provider failure';
       return { accepted: false, reason: 'PROVIDER_FAILED' };
     }
-    this.consumedNonces.add(cmd.nonce);
+    this.replayStore.recordCommand(cmd.commandId, cmd.nonce);
     cmd.status = 'EXECUTED';
     cmd.executedAt = this.clock.nowIso();
     return { accepted: true };

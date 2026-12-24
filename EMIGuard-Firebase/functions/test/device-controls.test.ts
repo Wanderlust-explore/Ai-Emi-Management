@@ -1,10 +1,15 @@
 import { strict as assert } from 'node:assert';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   ClockSource,
   DeviceControlEngine,
   ESSENTIAL_SERVICES_ALWAYS_ALLOWED,
   FakeDeviceControlProvider,
+  FileReplayNonceStore,
+  PublicKeyRing,
   ecdsaSignPayload,
   generateEcdsaP256KeyPair,
   verifyEcdsaSignature,
@@ -803,5 +808,168 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
         }),
       /permanently released/i
     );
+  });
+
+  it('rejects missing or retired keys even for UNLOCK/RELEASE/offline release and supports seamless key rotation', () => {
+    const clock = new FakeClock('2027-01-01T10:00:00.000Z');
+    const provider = new FakeDeviceControlProvider('SIMULATED_ONLY');
+    const kp1 = generateEcdsaP256KeyPair();
+    const kp2 = generateEcdsaP256KeyPair();
+    const engine = new DeviceControlEngine(clock, kp1, 'k1', allFlagsEnabledTestConfig());
+    engine.registerAgreementDevice({
+      agreementId: 'agr-rot',
+      organizationId: 'org-1',
+      deviceId: 'dev-rot',
+      customerUid: 'cust-1',
+      outstandingPaise: 1000000,
+      consentCaptured: true,
+      isDeviceFinancingLoan: true,
+    });
+
+    const unlockK1 = engine.unlockDevice({
+      agreementId: 'agr-rot',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      reason: 'Unlock signed with k1',
+    }).command;
+    const relK1 = engine.initiateRelease({
+      agreementId: 'agr-rot',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      reason: 'Release signed with k1',
+    });
+
+    // Empty/missing public key ring MUST reject everything (no signature bypass)
+    const emptyRing = new PublicKeyRing({}, '');
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-rot', unlockK1, provider, emptyRing), {
+      accepted: false,
+      reason: 'KEY_MISSING_OR_UNKNOWN',
+    });
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-rot', relK1.command, provider, emptyRing), {
+      accepted: false,
+      reason: 'KEY_MISSING_OR_UNKNOWN',
+    });
+    assert.throws(
+      () => engine.redeemOfflineReleaseToken('dev-rot', relK1.offlineToken, emptyRing),
+      /KEY_MISSING_OR_UNKNOWN/
+    );
+
+    // Rotate server to k2 keeping k1 in overlap ring: BOTH k1 and k2 succeed
+    engine.rotateSigningKey(kp2, 'k2', true);
+    const unlockK2 = engine.unlockDevice({
+      agreementId: 'agr-rot',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      reason: 'Unlock signed with k2',
+    }).command;
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-rot', unlockK1, provider), {
+      accepted: true,
+    });
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-rot', unlockK2, provider), {
+      accepted: true,
+    });
+
+    // Retire k1: old k1 command + offline token fail, new k2 UNLOCK/RELEASE/offline token succeed
+    engine.publicKeyRing.retireKey('k1');
+    const staleK1Unlock = { ...unlockK1, commandId: 'cmd_stale_k1', nonce: 'nonce_stale_k1' };
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-rot', staleK1Unlock, provider), {
+      accepted: false,
+      reason: 'KEY_MISSING_OR_UNKNOWN',
+    });
+    assert.throws(
+      () => engine.redeemOfflineReleaseToken('dev-rot', relK1.offlineToken),
+      /KEY_MISSING_OR_UNKNOWN/
+    );
+    const relK2 = engine.initiateRelease({
+      agreementId: 'agr-rot',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      reason: 'Release signed with k2 after k1 retired',
+    });
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-rot', relK2.command, provider), {
+      accepted: true,
+    });
+    const released = engine.redeemOfflineReleaseToken('dev-rot', relK2.offlineToken);
+    assert.equal(released.state, 'RELEASED');
+  });
+
+  it('persists used command IDs, nonces, and offline release codes across restarts and reboots', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'emiguard-replay-'));
+    const storeFile = path.join(tmpDir, 'replay-nonces.json');
+    try {
+      const clock = new FakeClock('2027-01-01T10:00:00.000Z');
+      const provider = new FakeDeviceControlProvider('SIMULATED_ONLY');
+      const kp = generateEcdsaP256KeyPair();
+
+      // Session 1: before app restart / phone reboot
+      const store1 = new FileReplayNonceStore(storeFile);
+      const engine1 = new DeviceControlEngine(clock, kp, 'k1', allFlagsEnabledTestConfig(), {
+        replayStore: store1,
+      });
+      engine1.registerAgreementDevice({
+        agreementId: 'agr-reboot',
+        organizationId: 'org-1',
+        deviceId: 'dev-reboot',
+        customerUid: 'cust-1',
+        outstandingPaise: 1000000,
+        consentCaptured: true,
+        isDeviceFinancingLoan: true,
+      });
+      const cmd = engine1.unlockDevice({
+        agreementId: 'agr-reboot',
+        actorUid: 'owner-1',
+        actorRole: 'OWNER',
+        reason: 'Pre-reboot unlock',
+      }).command;
+      const offTok = engine1.initiateRelease({
+        agreementId: 'agr-reboot',
+        actorUid: 'owner-1',
+        actorRole: 'OWNER',
+        reason: 'Pre-reboot release',
+      }).offlineToken;
+
+      assert.deepEqual(engine1.verifyAndDeliverCommand('dev-reboot', cmd, provider), {
+        accepted: true,
+      });
+      assert.equal(engine1.redeemOfflineReleaseToken('dev-reboot', offTok).state, 'RELEASED');
+
+      // Session 2: brand-new FileReplayNonceStore & DeviceControlEngine simulating full reboot
+      const store2 = new FileReplayNonceStore(storeFile);
+      const engine2 = new DeviceControlEngine(clock, kp, 'k1', allFlagsEnabledTestConfig(), {
+        replayStore: store2,
+      });
+      engine2.registerAgreementDevice({
+        agreementId: 'agr-reboot',
+        organizationId: 'org-1',
+        deviceId: 'dev-reboot',
+        customerUid: 'cust-1',
+        outstandingPaise: 1000000,
+        consentCaptured: true,
+        isDeviceFinancingLoan: true,
+      });
+
+      // Used command rejected by ID & nonce after reboot
+      assert.deepEqual(engine2.verifyAndDeliverCommand('dev-reboot', cmd, provider), {
+        accepted: false,
+        reason: 'REPLAY_DETECTED',
+      });
+      // Re-using commandId with a fresh nonce also blocked
+      assert.deepEqual(
+        engine2.verifyAndDeliverCommand('dev-reboot', { ...cmd, nonce: 'fresh-nonce-999' }, provider),
+        { accepted: false, reason: 'REPLAY_DETECTED' }
+      );
+      // Used offline release code rejected after reboot
+      assert.throws(
+        () => engine2.redeemOfflineReleaseToken('dev-reboot', offTok),
+        /already used/i
+      );
+      // Re-using tokenId with fresh nonce also blocked
+      assert.throws(
+        () => engine2.redeemOfflineReleaseToken('dev-reboot', { ...offTok, nonce: 'fresh-tok-nonce' }),
+        /already used/i
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

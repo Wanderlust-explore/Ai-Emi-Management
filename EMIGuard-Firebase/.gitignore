@@ -20,6 +20,8 @@ signing.properties
 .env.*
 !.env.example
 *.pem
+*.key
+*.der
 *.p12
 *.log
 coverage/

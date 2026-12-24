@@ -1,4 +1,5 @@
 import * as admin from 'firebase-admin';
+import { getFirestore } from 'firebase-admin/firestore';
 import { onCall, HttpsError, CallableRequest, CallableOptions } from 'firebase-functions/v2/https';
 import { setGlobalOptions } from 'firebase-functions/v2';
 import {
@@ -10,8 +11,9 @@ import {
 } from './services';
 import { AuthContext, DomainError } from './types';
 import { calculateEmiSchedule } from './emiEngine';
+import { DeviceControlBackendService } from './deviceControlService';
 
-admin.initializeApp();
+const firebaseApp = admin.apps.length > 0 ? admin.app() : admin.initializeApp();
 
 // Cost-control: bounded default concurrency & region near Indian users (asia-south1)
 setGlobalOptions({
@@ -37,7 +39,12 @@ const CALLABLE_SECURITY_OPTIONS: CallableOptions = {
   consumeAppCheckToken: false,
 };
 
-const firestoreDb = admin.firestore();
+// Support named Enterprise Firestore databases (set FIRESTORE_DATABASE_ID in Functions env).
+const configuredDatabaseId = process.env.FIRESTORE_DATABASE_ID?.trim();
+const firestoreDb =
+  configuredDatabaseId && configuredDatabaseId !== '(default)'
+    ? getFirestore(firebaseApp, configuredDatabaseId)
+    : getFirestore(firebaseApp);
 function getStorageBucket() {
   return admin.storage().bucket();
 }
@@ -84,6 +91,7 @@ const adminStore: DataStore = {
 };
 
 const service = new EmiGuardBackendService(adminStore);
+const controlService = new DeviceControlBackendService(adminStore);
 
 function toAuth(req: CallableRequest<unknown>): AuthContext | null {
   if (!req.auth) return null;
@@ -101,6 +109,7 @@ function handleError(err: unknown): never {
   if (err instanceof DomainError) {
     throw new HttpsError(err.code, err.message);
   }
+  console.error('Unhandled Cloud Function error:', err);
   throw new HttpsError('internal', 'Unexpected server error');
 }
 
@@ -382,6 +391,197 @@ export const evaluateDeviceCompatibility = onCall(CALLABLE_SECURITY_OPTIONS, asy
     return await service.evaluateDeviceCompatibility(
       toAuth(req),
       assertObjectPayload(req.data) as Parameters<typeof service.evaluateDeviceCompatibility>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+// =========================================================================
+// Web Admin Device-Financing Control Callables (browser never writes state)
+// =========================================================================
+
+export const getControlDashboard = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.getControlDashboard(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.getControlDashboard>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const listControlAgreements = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.listControlAgreements(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.listControlAgreements>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const getControlAgreementDetail = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.getControlAgreementDetail(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.getControlAgreementDetail>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const listDeviceHealth = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.listDeviceHealth(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.listDeviceHealth>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const listApprovals = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.listApprovals(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.listApprovals>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const listDisputesAdmin = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.listDisputesAdmin(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.listDisputesAdmin>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const viewLocationAndAlerts = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.viewLocationAndAlerts(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.viewLocationAndAlerts>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const listRestorationTimers = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.listRestorationTimers(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.listRestorationTimers>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const listAuditLogs = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.listAuditLogs(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.listAuditLogs>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const getControlSettings = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.getControlSettings(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.getControlSettings>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const sendControlNotice = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.sendControlNotice(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.sendControlNotice>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const requestFullRestriction = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.requestFullRestriction(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.requestFullRestriction>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const reviewFullRestrictionApproval = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.reviewFullRestrictionApproval(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.reviewFullRestrictionApproval>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const issueProtectiveCommand = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.issueProtectiveCommand(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.issueProtectiveCommand>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const issueOfflineReleaseCode = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.issueOfflineReleaseCode(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.issueOfflineReleaseCode>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const confirmDeviceCommandExecution = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.confirmDeviceCommandExecution(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.confirmDeviceCommandExecution>[1]
+    );
+  } catch (err) {
+    handleError(err);
+  }
+});
+
+export const updateControlDisputeState = onCall(CALLABLE_SECURITY_OPTIONS, async (req) => {
+  try {
+    return await controlService.updateControlDisputeState(
+      toAuth(req),
+      assertObjectPayload(req.data) as Parameters<typeof controlService.updateControlDisputeState>[1]
     );
   } catch (err) {
     handleError(err);
