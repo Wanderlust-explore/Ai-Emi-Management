@@ -5,6 +5,9 @@ import {
   DeviceControlEngine,
   ESSENTIAL_SERVICES_ALWAYS_ALLOWED,
   FakeDeviceControlProvider,
+  ecdsaSignPayload,
+  generateEcdsaP256KeyPair,
+  verifyEcdsaSignature,
 } from '../src/deviceControlEngine';
 import { DEVICE_RESTRICTION_CONFIG } from '../src/featureFlags';
 import { SharedDeviceRestrictionConfig } from '../src/generatedRestrictionConfig';
@@ -31,7 +34,8 @@ class FakeClock implements ClockSource {
   }
 }
 
-const TEST_SECRET = 'test-only-ephemeral-hmac-key-2026-xyz';
+const TEST_KEYPAIR = generateEcdsaP256KeyPair();
+const ATTACKER_KEYPAIR = generateEcdsaP256KeyPair();
 
 function allFlagsEnabledTestConfig(
   overrides: Partial<SharedDeviceRestrictionConfig['features']> = {}
@@ -55,7 +59,7 @@ function allFlagsEnabledTestConfig(
 describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', () => {
   it('blocks all restrictions when default central flags are OFF, while never blocking UNLOCK/STOP_RING/RELEASE', () => {
     const clock = new FakeClock('2027-01-01T09:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', DEVICE_RESTRICTION_CONFIG);
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', DEVICE_RESTRICTION_CONFIG);
     engine.registerAgreementDevice({
       agreementId: 'agr-off',
       organizationId: 'org-1',
@@ -103,7 +107,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('rejects non-device-financing loans per RBI 6 August 2026 mandate', () => {
     const clock = new FakeClock('2027-01-01T09:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     assert.throws(
       () =>
         engine.registerAgreementDevice({
@@ -121,7 +125,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('enforces exact fake-clock RBI DPD gates (days 29, 30, 59, 60), notices, 2-person approval & essentials', () => {
     const clock = new FakeClock('2027-01-01T09:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     const rec0 = engine.registerAgreementDevice({
       agreementId: 'agr-rbi',
       organizationId: 'org-1',
@@ -231,7 +235,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('pauses escalation and unlocks immediately on dispute', () => {
     const clock = new FakeClock('2027-01-01T09:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     engine.registerAgreementDevice({
       agreementId: 'agr-disp',
       organizationId: 'org-1',
@@ -266,7 +270,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('tracks 1-hour restoration SLA and calculates ₹250/hr breach liability on delayed confirmation', () => {
     const clock = new FakeClock('2027-01-01T10:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     engine.registerAgreementDevice({
       agreementId: 'agr-sla',
       organizationId: 'org-1',
@@ -290,7 +294,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
   it('validates command signatures, expiry, replay/duplicates, wrong device, and offline retries', () => {
     const clock = new FakeClock('2027-01-01T10:00:00.000Z');
     const provider = new FakeDeviceControlProvider('SIMULATED_ONLY');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     engine.registerAgreementDevice({
       agreementId: 'agr-cmd',
       organizationId: 'org-1',
@@ -348,7 +352,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('handles customer-only ring timeout, TTL location, alert-only relocation, and factory reset authority', () => {
     const clock = new FakeClock('2027-01-01T10:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     engine.registerAgreementDevice({
       agreementId: 'agr-feat',
       organizationId: 'org-1',
@@ -502,7 +506,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('automatically lifts active restrictions when a feature flag turns OFF and enforces permanent release + offline token', () => {
     const clock = new FakeClock('2027-01-01T10:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     engine.registerAgreementDevice({
       agreementId: 'agr-rel',
       organizationId: 'org-1',
@@ -615,7 +619,7 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
 
   it('guarantees unlock, stop-ring, and zero-balance release never depend on flags', () => {
     const clock = new FakeClock('2027-01-01T10:00:00.000Z');
-    const engine = new DeviceControlEngine(clock, TEST_SECRET, 'k1', allFlagsEnabledTestConfig());
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'k1', allFlagsEnabledTestConfig());
     engine.registerAgreementDevice({
       agreementId: 'agr-flagfree',
       organizationId: 'org-1',
@@ -667,5 +671,137 @@ describe('Device-Financing Controls — Phase 2 (Fake Providers & Fake Clock)', 
     });
     assert.equal(rel.record.state, 'RELEASE_PENDING');
     assert.equal(rel.command.action, 'RELEASE');
+  });
+
+  it('uses asymmetric ECDSA P-256 so public-key verification succeeds and attacker keys cannot forge commands or tokens', () => {
+    const clock = new FakeClock('2027-01-01T10:00:00.000Z');
+    const provider = new FakeDeviceControlProvider('SIMULATED_ONLY');
+    const engine = new DeviceControlEngine(clock, TEST_KEYPAIR, 'ecdsa-test-v1', allFlagsEnabledTestConfig());
+    engine.registerAgreementDevice({
+      agreementId: 'agr-ecdsa',
+      organizationId: 'org-1',
+      deviceId: 'dev-ecdsa',
+      customerUid: 'cust-1',
+      outstandingPaise: 1590000,
+      consentCaptured: true,
+      isDeviceFinancingLoan: true,
+    });
+    const n30 = engine.sendNotice({
+      agreementId: 'agr-ecdsa',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      kind: 'WARNING_30_DPD',
+      channel: 'SMS',
+      message: '30 DPD notice',
+    });
+    engine.markNoticeDelivered(n30.noticeId);
+    engine.updateDpd('agr-ecdsa', 60);
+
+    // Missing 60-DPD delivered notice blocks full restriction approval
+    assert.throws(
+      () =>
+        engine.requestFullRestrictionApproval({
+          agreementId: 'agr-ecdsa',
+          requesterUid: 'mgr-1',
+          requesterRole: 'BRANCH_MANAGER',
+          reason: 'Missing 60 DPD notice',
+        }),
+      /60-DPD final advance notice/i
+    );
+    const n60 = engine.sendNotice({
+      agreementId: 'agr-ecdsa',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      kind: 'FINAL_WARNING_60_DPD',
+      channel: 'PUSH',
+      message: 'Final 60 DPD notice',
+    });
+    engine.markNoticeDelivered(n60.noticeId);
+
+    // Unauthorized role cannot approve 2-person full restriction
+    const req = engine.requestFullRestrictionApproval({
+      agreementId: 'agr-ecdsa',
+      requesterUid: 'mgr-1',
+      requesterRole: 'BRANCH_MANAGER',
+      reason: '60 DPD check',
+    });
+    assert.throws(
+      () =>
+        engine.reviewFullRestrictionApproval({
+          requestId: req.requestId,
+          approverUid: 'collector-1',
+          approverRole: 'COLLECTION_EXECUTIVE',
+          decision: 'APPROVE',
+          note: 'Unauthorized approval',
+        }),
+      /not authorized/i
+    );
+
+    const { command } = engine.applyPartialRestriction({
+      agreementId: 'agr-ecdsa',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      reason: 'Test ECDSA signed restriction',
+    });
+    const canonicalCmd = [
+      command.commandId,
+      command.agreementId,
+      command.deviceId,
+      command.action,
+      command.issuedAt,
+      command.expiresAt,
+      command.nonce,
+      command.keyId,
+      command.issuerUid,
+      command.approverUid ?? '',
+      command.autoStopAt ?? '',
+    ].join('|');
+
+    // Public key verifies valid server signature
+    assert.equal(verifyEcdsaSignature(engine.publicKeyPem, canonicalCmd, command.signature), true);
+    // Public key cannot be used to sign
+    assert.throws(() => ecdsaSignPayload(engine.publicKeyPem, canonicalCmd));
+    // Forged signature signed with attacker's ECDSA private key is rejected
+    const forgedSig = ecdsaSignPayload(ATTACKER_KEYPAIR.privateKeyPem, canonicalCmd);
+    assert.equal(verifyEcdsaSignature(engine.publicKeyPem, canonicalCmd, forgedSig), false);
+    assert.deepEqual(
+      engine.verifyAndDeliverCommand('dev-ecdsa', { ...command, signature: forgedSig }, provider),
+      { accepted: false, reason: 'INVALID_SIGNATURE' }
+    );
+
+    // Issue offline release token, verify tampering agreementId fails, then release permanently
+    const { offlineToken } = engine.initiateRelease({
+      agreementId: 'agr-ecdsa',
+      actorUid: 'owner-1',
+      actorRole: 'OWNER',
+      reason: 'Permanent release',
+    });
+    assert.throws(
+      () =>
+        engine.redeemOfflineReleaseToken('dev-ecdsa', {
+          ...offlineToken,
+          agreementId: 'agr-other',
+        }),
+      /Invalid offline release token signature/i
+    );
+    const released = engine.redeemOfflineReleaseToken('dev-ecdsa', offlineToken);
+    assert.equal(released.state, 'RELEASED');
+
+    // Pre-issued restriction command CANNOT be delivered after permanent release
+    assert.deepEqual(engine.verifyAndDeliverCommand('dev-ecdsa', command, provider), {
+      accepted: false,
+      reason: 'ALREADY_RELEASED',
+    });
+    // Full-restriction request is also blocked on a released device
+    assert.throws(
+      () =>
+        engine.requestFullRestrictionApproval({
+          agreementId: 'agr-ecdsa',
+          requesterUid: 'mgr-1',
+          requesterRole: 'BRANCH_MANAGER',
+          reason: 'Should fail on released device',
+        }),
+      /permanently released/i
+    );
   });
 });

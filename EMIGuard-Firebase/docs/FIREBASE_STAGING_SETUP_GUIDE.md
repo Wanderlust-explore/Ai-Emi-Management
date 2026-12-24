@@ -12,7 +12,8 @@ This document describes the exact Firebase Console steps required to connect bot
 | Staging `google-services.json` | `app-admin/src/staging/google-services.json` & `app-customer/src/staging/google-services.json` | **Missing real files** (only `*.example.json` templates exist) |
 | Cloud Functions region | `asia-south1` | Configured in `functions/src/index.ts` |
 | App Check enforcement | `shouldEnforceAppCheck()` | Enforced outside the official Firebase Emulator |
-| Commercial device restrictions | `REAL_RESTRICTIONS_ENABLED = false` / `REAL_DEVICE_RESTRICTIONS_ENABLED = false` | **Hard-disabled** pending official DLC partner authorization |
+| Commercial device restrictions | `shared/device-restriction-config.json` (all 7 flags `false`) | **Hard-disabled** pending official DLC partner authorization |
+| Command & release-token signing | ECDSA P-256 (`prime256v1` / `SHA256withECDSA`) | Server holds PKCS#8 private key (`DEVICE_COMMAND_PRIVATE_KEY`); apps verify-only with SPKI public key |
 
 No demo credentials or invented Firebase keys are committed. Demo, dev (emulator), staging, and production flavors remain strictly isolated.
 
@@ -20,38 +21,60 @@ No demo credentials or invented Firebase keys are committed. Demo, dev (emulator
 
 Use **one** dedicated Firebase staging project (for example, `emiguard-staging`) for both Android apps. Do not activate paid plans without owner approval.
 
-1. **Create / select staging project** in the Firebase Console (`emiguard-staging`).
+All CLI commands below must be run from the **`EMIGuard-Firebase/`** directory (where `firebase.json` and `.firebaserc` live):
+
+```bash
+cd EMIGuard-Firebase
+```
+
+1. **Create / select staging project** in the Firebase Console (`emiguard-staging`), and update the `"staging"` alias in `EMIGuard-Firebase/.firebaserc`.
 2. **Register both Android apps**:
    - Admin app: package name **`in.emiguard.admin.staging`**
    - Customer app: package name **`in.emiguard.customer.staging`**
    - Add SHA-1 and SHA-256 signing fingerprints for your debug/staging keystore (required for **Phone OTP** and **App Check / Play Integrity**).
-3. **Download both `google-services.json` files** (never commit secrets to public repos):
-   - Local builds: place at `app-admin/src/staging/google-services.json` and `app-customer/src/staging/google-services.json`.
+3. **Register Web app (for web portal / landing integration)**:
+   - In Firebase Console → Project settings → Your apps → **Add app → Web (`</>`)**, register **`EMIGuard Web Staging`**.
+   - Copy the public web SDK config values (`apiKey`, `authDomain`, `projectId`, `storageBucket`, `messagingSenderId`, `appId`) into your web environment as `VITE_FIREBASE_*` variables (never commit private secrets).
+   - *Current repo note:* the root landing app (`src/App.tsx`) does not currently initialize the Firebase JS SDK.
+4. **Download both `google-services.json` files** (never commit secrets to public repos):
+   - Local builds: place at `EMIGuard-Firebase/app-admin/src/staging/google-services.json` and `EMIGuard-Firebase/app-customer/src/staging/google-services.json`.
    - GitHub Actions CI: store contents in repository secrets **`ADMIN_STAGING_GOOGLE_SERVICES_JSON`** and **`CUSTOMER_STAGING_GOOGLE_SERVICES_JSON`**.
-4. **Enable Authentication providers**:
+5. **Enable Authentication providers**:
    - **Email/Password** (enabled)
    - **Phone** (enabled; add test phone numbers for staging QA to avoid SMS quota charges)
-5. **Provision Firestore Database**:
+6. **Provision Firestore Database**:
    - Region: **`asia-south1`** (matches Cloud Functions region)
-   - Deploy rules and indexes:
+   - Deploy rules and indexes (from `EMIGuard-Firebase/`):
      ```bash
      firebase deploy --only firestore:rules,firestore:indexes --project emiguard-staging
      ```
-6. **Provision Cloud Storage**:
-   - Deploy rules:
+7. **Enable and Provision Cloud Storage**:
+   - In Firebase Console → **Storage → Get started**, enable the default bucket in **`asia-south1`** (wait for bucket creation to finish before deploying rules).
+   - Deploy rules (from `EMIGuard-Firebase/`):
      ```bash
      firebase deploy --only storage --project emiguard-staging
      ```
-7. **Deploy Cloud Functions** (`asia-south1`, requires Blaze plan — obtain approval first):
+8. **Store Server-Only ECDSA P-256 Signing Secret BEFORE Deploying Functions**:
+   - Generate a P-256 keypair offline (never commit the private key):
+     ```bash
+     openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt -out ecdsa-private.pem
+     openssl ec -in ecdsa-private.pem -pubout -out ecdsa-public.pem
+     ```
+   - Upload **only the private key** to Firebase Secret Manager:
+     ```bash
+     firebase functions:secrets:set DEVICE_COMMAND_PRIVATE_KEY --project emiguard-staging < ecdsa-private.pem
+     ```
+   - Pin only `ecdsa-public.pem` (SPKI public key) in the Android clients (`EcdsaCommandVerifier` is verify-only), and delete local `ecdsa-private.pem`.
+9. **Deploy Cloud Functions** (`asia-south1`, requires Blaze plan — obtain approval first, from `EMIGuard-Firebase/`):
    ```bash
    npm --prefix functions run build
    firebase deploy --only functions --project emiguard-staging
    ```
-8. **Enable App Check**:
-   - Register **Play Integrity** for production/staging builds.
-   - Use **Debug Provider** tokens ONLY inside authorized developer devices (never commit debug tokens).
-9. **Verify Firebase Cloud Messaging (FCM)**:
-   - Enabled automatically with Firebase project registration; ensure `POST_NOTIFICATIONS` permission is accepted on Android 13+.
+10. **Enable App Check**:
+    - Register **Play Integrity** for staging/production Android apps and **reCAPTCHA Enterprise** for Web.
+    - Use **Debug Provider** tokens ONLY inside authorized developer devices (never commit debug tokens).
+11. **Verify Firebase Cloud Messaging (FCM)**:
+    - Enabled automatically with Firebase project registration; ensure `POST_NOTIFICATIONS` permission is accepted on Android 13+.
 
 ## 3. Complete Onboarding & Authorization Flows Implemented
 
@@ -76,11 +99,10 @@ Use **one** dedicated Firebase staging project (for example, `emiguard-staging`)
 ## 4. Verification Summary & Honest Environment Gaps
 
 - **Verified locally in this container**:
-  - Backend TypeScript lint + unit tests (`functions/`), including the new **P0 Onboarding Bootstrap & Staff Invitation Security Suite** (read-before-write enforced via `InMemoryTransactionalStore`).
-  - Kotlin syntax / brace balance & XML checks across modified Android files.
-  - Root web project landing page (`npm run build` & `npm run lint`).
+  - Backend TypeScript lint, build & unit tests (`functions/`), including ECDSA P-256 signing/forgery & `device-controls.test.js` suites.
+  - Firestore & Storage security rules tests in the Firebase Emulator (`19/19` passed with JDK 25).
+  - Root TypeScript check (`tsc --noEmit`).
 - **Not executed in this container (missing tools / credentials)**:
-  - Live Firebase Staging tests (no real `google-services.json` or Firebase Console credentials).
-  - Firestore Emulator security-rules test run (requires Java runtime).
-  - Android Gradle compilation, unit tests, Android Lint, and APK generation (requires Java/Gradle/Android SDK or GitHub Actions).
+  - Live Firebase Staging deployment/tests (no real `google-services.json`, `.firebaserc` project IDs, or Blaze approval).
+  - Android Gradle compilation, Kotlin JUnit tests, Android Lint, and APK generation (JDK 17, Android SDK 35, Gradle, and `gradle-wrapper.jar` are not present in this container; queued in `.github/workflows/android-build.yml` and `.github/workflows/ci.yml`).
   - Registration screenshots from physical devices/emulators and GitHub Actions artifact URLs (require pushing to GitHub).

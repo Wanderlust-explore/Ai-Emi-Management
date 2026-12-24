@@ -6,7 +6,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.charset.StandardCharsets
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.time.Instant
+import java.util.Base64
 
 class DeviceControlRuntimeTest {
 
@@ -17,7 +23,28 @@ class DeviceControlRuntimeTest {
         }
     }
 
-    private val testSecret = "test-device-control-hmac-secret-2026"
+    private fun generateTestKeyPair(): KeyPair {
+        val gen = KeyPairGenerator.getInstance("EC")
+        gen.initialize(ECGenParameterSpec("secp256r1"))
+        return gen.generateKeyPair()
+    }
+
+    private fun toPublicKeyPem(keyPair: KeyPair): String {
+        val b64 = Base64.getMimeEncoder(64, "\n".toByteArray(StandardCharsets.US_ASCII))
+            .encodeToString(keyPair.public.encoded)
+        return "-----BEGIN PUBLIC KEY-----\n$b64\n-----END PUBLIC KEY-----\n"
+    }
+
+    private fun signWithPrivateKeyForTest(keyPair: KeyPair, canonicalPayload: String): String {
+        val sig = Signature.getInstance("SHA256withECDSA")
+        sig.initSign(keyPair.private)
+        sig.update(canonicalPayload.toByteArray(StandardCharsets.UTF_8))
+        return sig.sign().joinToString("") { "%02x".format(it) }
+    }
+
+    private val serverKeyPair = generateTestKeyPair()
+    private val serverPublicKeyPem = toPublicKeyPem(serverKeyPair)
+    private val attackerKeyPair = generateTestKeyPair()
 
     private fun allFlagsOnForTest() = EffectiveControlFlags(
         masterEnabled = true,
@@ -53,7 +80,7 @@ class DeviceControlRuntimeTest {
             signatureHex = ""
         )
         return unsigned.copy(
-            signatureHex = HmacCommandSigner.signHex(testSecret, unsigned.canonicalPayload())
+            signatureHex = signWithPrivateKeyForTest(serverKeyPair, unsigned.canonicalPayload())
         )
     }
 
@@ -100,7 +127,7 @@ class DeviceControlRuntimeTest {
     @Test
     fun commandVerifierChecksSignatureExpiryReplayDeviceAndRelease() {
         val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
-        val verifier = CommandVerifier(clock, testSecret, "dev-1")
+        val verifier = CommandVerifier(clock, serverPublicKeyPem, "dev-1")
         val flags = allFlagsOnForTest()
 
         // Valid command accepted once
@@ -124,6 +151,16 @@ class DeviceControlRuntimeTest {
         assertEquals(
             CommandVerificationResult.Rejected("INVALID_SIGNATURE"),
             verifier.verify(tampered, flags, isPermanentlyReleased = false)
+        )
+
+        // Forged command signed by attacker's private key blocked
+        val unsignedForForgery = signCommand(clock, DeviceCommandAction.RESTRICT_PARTIAL, nonce = "n3b")
+        val forged = unsignedForForgery.copy(
+            signatureHex = signWithPrivateKeyForTest(attackerKeyPair, unsignedForForgery.canonicalPayload())
+        )
+        assertEquals(
+            CommandVerificationResult.Rejected("INVALID_SIGNATURE"),
+            verifier.verify(forged, flags, isPermanentlyReleased = false)
         )
 
         // Expired command blocked
@@ -150,7 +187,7 @@ class DeviceControlRuntimeTest {
     @Test
     fun offlineReleaseTokenEnforcesBindingSignatureExpiryAndSingleUse() {
         val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
-        val verifier = OfflineReleaseTokenVerifier(clock, testSecret, "dev-1", "agr-1")
+        val verifier = OfflineReleaseTokenVerifier(clock, serverPublicKeyPem, "dev-1", "agr-1")
         val unsigned = OfflineReleaseToken(
             tokenId = "off-1",
             agreementId = "agr-1",
@@ -162,7 +199,7 @@ class DeviceControlRuntimeTest {
             signatureHex = ""
         )
         val token = unsigned.copy(
-            signatureHex = HmacCommandSigner.signHex(testSecret, unsigned.canonicalPayload())
+            signatureHex = signWithPrivateKeyForTest(serverKeyPair, unsigned.canonicalPayload())
         )
         assertEquals(
             CommandVerificationResult.Rejected("WRONG_DEVICE"),
@@ -176,6 +213,14 @@ class DeviceControlRuntimeTest {
             CommandVerificationResult.Rejected("INVALID_SIGNATURE"),
             verifier.verify(token.copy(signatureHex = "a".repeat(64)))
         )
+        val forgedToken = unsigned.copy(
+            nonce = "off-nonce-forged",
+            signatureHex = signWithPrivateKeyForTest(attackerKeyPair, unsigned.copy(nonce = "off-nonce-forged").canonicalPayload())
+        )
+        assertEquals(
+            CommandVerificationResult.Rejected("INVALID_SIGNATURE"),
+            verifier.verify(forgedToken)
+        )
         assertEquals(CommandVerificationResult.Accepted, verifier.verify(token))
         assertEquals(CommandVerificationResult.Rejected("TOKEN_ALREADY_USED"), verifier.verify(token))
 
@@ -184,7 +229,7 @@ class DeviceControlRuntimeTest {
             expiresAtIso = clock.now().minusSeconds(10).toString()
         )
         val expiredToken = expiredUnsigned.copy(
-            signatureHex = HmacCommandSigner.signHex(testSecret, expiredUnsigned.canonicalPayload())
+            signatureHex = signWithPrivateKeyForTest(serverKeyPair, expiredUnsigned.canonicalPayload())
         )
         assertEquals(CommandVerificationResult.Rejected("TOKEN_EXPIRED"), verifier.verify(expiredToken))
     }

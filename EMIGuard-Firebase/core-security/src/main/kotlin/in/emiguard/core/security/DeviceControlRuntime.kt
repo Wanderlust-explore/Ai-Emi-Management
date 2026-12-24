@@ -1,10 +1,12 @@
 package `in`.emiguard.core.security
 
 import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
+import java.security.KeyFactory
+import java.security.PublicKey
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
 import java.time.Instant
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
+import java.util.Base64
 
 /**
  * Clock abstraction for deterministic unit testing (e.g., DPD 29/30/59/60, ring timeout, TTL).
@@ -81,21 +83,34 @@ data class EffectiveControlFlags(
     )
 }
 
-object HmacCommandSigner {
-    private val HEX_64 = Regex("^[0-9a-fA-F]{64}$")
+/**
+ * Verify-only ECDSA P-256 (SHA256withECDSA, DER hex signature) verifier.
+ * Android apps ONLY hold the backend's public key (X.509 SPKI PEM) — they have
+ * NO signing method and CANNOT extract a secret capable of forging commands or tokens.
+ */
+object EcdsaCommandVerifier {
+    private val HEX_EVEN = Regex("^[0-9a-fA-F]+$")
 
-    fun signHex(secret: String, canonicalPayload: String): String {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
-        val digest = mac.doFinal(canonicalPayload.toByteArray(StandardCharsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
+    fun parsePublicKeyPem(publicKeyPem: String): PublicKey {
+        val base64 = publicKeyPem
+            .replace("-----BEGIN PUBLIC KEY-----", "")
+            .replace("-----END PUBLIC KEY-----", "")
+            .replace("\\s".toRegex(), "")
+        val der = Base64.getDecoder().decode(base64)
+        return KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(der))
     }
 
-    fun verifyHex(secret: String, canonicalPayload: String, providedHex: String): Boolean {
-        if (!HEX_64.matches(providedHex)) return false
-        val expected = hexToBytes(signHex(secret, canonicalPayload))
-        val provided = hexToBytes(providedHex)
-        return MessageDigest.isEqual(expected, provided)
+    fun verifyHex(publicKeyPem: String, canonicalPayload: String, providedHex: String): Boolean {
+        if (providedHex.isEmpty() || providedHex.length % 2 != 0 || !HEX_EVEN.matches(providedHex)) {
+            return false
+        }
+        return runCatching {
+            val publicKey = parsePublicKeyPem(publicKeyPem)
+            val sig = Signature.getInstance("SHA256withECDSA")
+            sig.initVerify(publicKey)
+            sig.update(canonicalPayload.toByteArray(StandardCharsets.UTF_8))
+            sig.verify(hexToBytes(providedHex))
+        }.getOrDefault(false)
     }
 
     private fun hexToBytes(hex: String): ByteArray {
@@ -115,12 +130,12 @@ sealed class CommandVerificationResult {
 /**
  * Device-side verifier for backend-signed financing control commands.
  * Enforces: device binding, nonce replay protection, expiry window,
- * constant-time HMAC-SHA256 check, permanently-released guard, and
+ * asymmetric ECDSA P-256 public-key check, permanently-released guard, and
  * disable-only flag checks (never blocking UNLOCK/STOP_RING/RELEASE/STOP_LOCATION/CLEAR_FACTORY_RESET_BLOCK).
  */
 class CommandVerifier(
     private val clock: ControlClock,
-    private val signingSecret: String,
+    private val publicKeyPem: String,
     private val expectedDeviceId: String,
     private val consumedNonces: MutableSet<String> = mutableSetOf()
 ) {
@@ -140,7 +155,7 @@ class CommandVerifier(
         if (clock.now().isAfter(expiresAt)) {
             return CommandVerificationResult.Rejected("COMMAND_EXPIRED")
         }
-        if (!HmacCommandSigner.verifyHex(signingSecret, cmd.canonicalPayload(), cmd.signatureHex)) {
+        if (!EcdsaCommandVerifier.verifyHex(publicKeyPem, cmd.canonicalPayload(), cmd.signatureHex)) {
             return CommandVerificationResult.Rejected("INVALID_SIGNATURE")
         }
         if (isPermanentlyReleased && !cmd.action.isUnblockableSafetyAction) {
@@ -155,12 +170,12 @@ class CommandVerifier(
 }
 
 /**
- * Verifies signed offline release tokens for zero-connectivity device release.
+ * Verifies backend-signed offline release tokens using the pinned ECDSA P-256 public key.
  * Tokens are bound to agreementId + deviceId, expire cleanly, and are single-use.
  */
 class OfflineReleaseTokenVerifier(
     private val clock: ControlClock,
-    private val signingSecret: String,
+    private val publicKeyPem: String,
     private val expectedDeviceId: String,
     private val expectedAgreementId: String,
     private val consumedNonces: MutableSet<String> = mutableSetOf()
@@ -183,7 +198,7 @@ class OfflineReleaseTokenVerifier(
         if (clock.now().isAfter(expiresAt)) {
             return CommandVerificationResult.Rejected("TOKEN_EXPIRED")
         }
-        if (!HmacCommandSigner.verifyHex(signingSecret, token.canonicalPayload(), token.signatureHex)) {
+        if (!EcdsaCommandVerifier.verifyHex(publicKeyPem, token.canonicalPayload(), token.signatureHex)) {
             return CommandVerificationResult.Rejected("INVALID_SIGNATURE")
         }
         consumedNonces.add(token.nonce)

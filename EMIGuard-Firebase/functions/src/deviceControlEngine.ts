@@ -1,4 +1,11 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  createPrivateKey,
+  createPublicKey,
+  createSign,
+  createVerify,
+  generateKeyPairSync,
+  randomBytes,
+} from 'node:crypto';
 import {
   computeRequiredLiftActions,
   isCommandActionPermittedByFlags,
@@ -260,20 +267,63 @@ export class FakeDeviceControlProvider implements DeviceControlProviderAdapter {
   }
 }
 
-export function hmacSignPayload(secret: string, canonicalPayload: string): string {
-  return createHmac('sha256', secret).update(canonicalPayload).digest('hex');
+/**
+ * Server-side asymmetric ECDSA P-256 (prime256v1 / secp256r1) keypair.
+ * privateKeyPem (PKCS#8 PEM) stays strictly on the backend (Secret Manager).
+ * publicKeyPem (SPKI PEM) is safe to embed/pin in Android clients (verify-only).
+ */
+export interface DeviceCommandKeyPair {
+  privateKeyPem: string;
+  publicKeyPem: string;
 }
 
-export function verifyHmacSignature(
-  secret: string,
+const DER_HEX_PATTERN = /^[0-9a-f]+$/i;
+const UNBLOCKABLE_SAFETY_ACTIONS: ReadonlySet<DeviceCommandAction> = new Set([
+  'UNLOCK',
+  'STOP_RING',
+  'RELEASE',
+  'STOP_LOCATION',
+  'CLEAR_FACTORY_RESET_BLOCK',
+]);
+
+export function generateEcdsaP256KeyPair(): DeviceCommandKeyPair {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', {
+    namedCurve: 'prime256v1',
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return { privateKeyPem: privateKey, publicKeyPem: publicKey };
+}
+
+export function ecdsaSignPayload(privateKeyPem: string, canonicalPayload: string): string {
+  const key = createPrivateKey({ key: privateKeyPem, format: 'pem' });
+  if (key.asymmetricKeyType !== 'ec') {
+    throw new DomainError('invalid-argument', 'Command signing key must be an ECDSA P-256 private key');
+  }
+  const signer = createSign('SHA256');
+  signer.update(canonicalPayload, 'utf8');
+  signer.end();
+  return signer.sign(key).toString('hex');
+}
+
+export function verifyEcdsaSignature(
+  publicKeyPem: string,
   canonicalPayload: string,
   providedHex: string
 ): boolean {
-  if (!/^[0-9a-f]{64}$/i.test(providedHex)) return false;
-  const expected = Buffer.from(hmacSignPayload(secret, canonicalPayload), 'hex');
-  const provided = Buffer.from(providedHex, 'hex');
-  if (expected.length !== provided.length) return false;
-  return timingSafeEqual(expected, provided);
+  if (!providedHex || providedHex.length % 2 !== 0 || !DER_HEX_PATTERN.test(providedHex)) {
+    return false;
+  }
+  try {
+    const pubKey = createPublicKey({ key: publicKeyPem, format: 'pem' });
+    if (pubKey.asymmetricKeyType !== 'ec') return false;
+    const verifier = createVerify('SHA256');
+    verifier.update(canonicalPayload, 'utf8');
+    verifier.end();
+    return verifier.verify(pubKey, Buffer.from(providedHex, 'hex'));
+  } catch {
+    return false;
+  }
 }
 
 function canonicalCommandPayload(cmd: Omit<SignedDeviceCommand, 'signature' | 'status' | 'attempts' | 'lastError' | 'executedAt'>): string {
@@ -340,18 +390,31 @@ export class DeviceControlEngine {
   private readonly consumedOfflineNonces = new Set<string>();
   private counter = 0;
 
+  private readonly privateKeyPem: string;
+  public readonly publicKeyPem: string;
+
   constructor(
     private readonly clock: ClockSource,
-    private readonly signingSecret: string,
-    private readonly keyId: string = 'dev-hmac-v1',
+    keyPair: DeviceCommandKeyPair,
+    private readonly keyId: string = 'ecdsa-p256-v1',
     private config: SharedDeviceRestrictionConfig = resolveDeviceRestrictionConfig()
   ) {
-    if (!signingSecret || signingSecret.length < 16) {
+    if (!keyPair?.privateKeyPem || !keyPair?.publicKeyPem) {
       throw new DomainError(
         'invalid-argument',
-        'A strong command signing secret (min 16 chars) is required'
+        'An ECDSA P-256 private/public keypair is required for command signing'
       );
     }
+    const priv = createPrivateKey({ key: keyPair.privateKeyPem, format: 'pem' });
+    const pub = createPublicKey({ key: keyPair.publicKeyPem, format: 'pem' });
+    if (priv.asymmetricKeyType !== 'ec' || pub.asymmetricKeyType !== 'ec') {
+      throw new DomainError(
+        'invalid-argument',
+        'Command signing keys must be ECDSA P-256 keys'
+      );
+    }
+    this.privateKeyPem = keyPair.privateKeyPem;
+    this.publicKeyPem = keyPair.publicKeyPem;
   }
 
   private nextId(prefix: string): string {
@@ -437,7 +500,7 @@ export class DeviceControlEngine {
       approverUid: params.approverUid ?? null,
       autoStopAt: params.autoStopAt ?? null,
     };
-    const signature = hmacSignPayload(this.signingSecret, canonicalCommandPayload(unsigned));
+    const signature = ecdsaSignPayload(this.privateKeyPem, canonicalCommandPayload(unsigned));
     const cmd: SignedDeviceCommand = {
       ...unsigned,
       signature,
@@ -1242,7 +1305,7 @@ export class DeviceControlEngine {
     };
     const offlineToken: OfflineReleaseToken = {
       ...unsignedToken,
-      signature: hmacSignPayload(this.signingSecret, canonicalOfflineTokenPayload(unsignedToken)),
+      signature: ecdsaSignPayload(this.privateKeyPem, canonicalOfflineTokenPayload(unsignedToken)),
       redeemedAt: null,
     };
     this.offlineTokens.set(offlineToken.tokenId, offlineToken);
@@ -1314,8 +1377,8 @@ export class DeviceControlEngine {
     if (this.consumedOfflineNonces.has(token.nonce)) {
       throw new DomainError('already-exists', 'Offline release token already used (replay blocked)');
     }
-    const ok = verifyHmacSignature(
-      this.signingSecret,
+    const ok = verifyEcdsaSignature(
+      this.publicKeyPem,
       canonicalOfflineTokenPayload(token),
       token.signature
     );
@@ -1363,9 +1426,14 @@ export class DeviceControlEngine {
       cmd.status = 'EXPIRED';
       return { accepted: false, reason: 'COMMAND_EXPIRED' };
     }
-    const sigOk = verifyHmacSignature(this.signingSecret, canonicalCommandPayload(cmd), cmd.signature);
+    const sigOk = verifyEcdsaSignature(this.publicKeyPem, canonicalCommandPayload(cmd), cmd.signature);
     if (!sigOk) {
       return { accepted: false, reason: 'INVALID_SIGNATURE' };
+    }
+    const rec = this.records.get(cmd.agreementId);
+    if (rec?.isPermanentlyReleased && !UNBLOCKABLE_SAFETY_ACTIONS.has(cmd.action)) {
+      cmd.status = 'CANCELLED';
+      return { accepted: false, reason: 'ALREADY_RELEASED' };
     }
     if (!isCommandActionPermittedByFlags(cmd.action, this.config)) {
       cmd.status = 'CANCELLED';

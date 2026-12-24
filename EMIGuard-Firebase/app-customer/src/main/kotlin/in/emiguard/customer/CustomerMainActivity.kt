@@ -541,7 +541,7 @@ class CustomerMainActivity : ComponentActivity() {
                                         onStopRing = { isRingingSimulated = false },
                                         onToggleLocationConsent = { granted -> locationConsentGranted = granted },
                                         onSubmitOfflineReleaseToken = { _ ->
-                                            // Verified server-side / offline HMAC verifier before state change
+                                            // Verified via offline ECDSA P-256 public-key verifier before state change
                                             vm.clearMessage()
                                         }
                                     )
