@@ -298,4 +298,148 @@ describe('EMIGuard Firestore & Storage Security Rules', () => {
     await assertFails(getDoc(doc(unverifiedOwnerDb, `organizations/${ORG_A}/customers/cust-1`)));
     await assertFails(getDoc(doc(unverifiedOwnerDb, `organizations/${ORG_A}/agreements/agr-1`)));
   });
+
+  it('prevents customers, other orgs, and even owners from changing device control state directly', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `organizations/${ORG_A}/device_control_records/agr-1`), {
+        agreementId: 'agr-1',
+        organizationId: ORG_A,
+        deviceId: 'dev-1',
+        linkedUserId: 'user-cust-1',
+        state: 'ENROLLED',
+        dpd: 0,
+      });
+    });
+
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+    const cust2Db = testEnv.authenticatedContext('user-cust-2', { phone_number: '+919811112222' }).firestore();
+    const ownerADb = testEnv.authenticatedContext('owner-a', { email_verified: true }).firestore();
+    const ownerBDb = testEnv.authenticatedContext('owner-b', { email_verified: true }).firestore();
+
+    await assertSucceeds(getDoc(doc(cust1Db, `organizations/${ORG_A}/device_control_records/agr-1`)));
+    await assertSucceeds(getDoc(doc(ownerADb, `organizations/${ORG_A}/device_control_records/agr-1`)));
+    await assertFails(getDoc(doc(cust2Db, `organizations/${ORG_A}/device_control_records/agr-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/device_control_records/agr-1`)));
+    await assertFails(setDoc(doc(cust1Db, `organizations/${ORG_A}/device_control_records/agr-1`), { state: 'RELEASED' }));
+    await assertFails(setDoc(doc(ownerBDb, `organizations/${ORG_A}/device_control_records/agr-1`), { state: 'RESTRICTED' }));
+    await assertFails(setDoc(doc(ownerADb, `organizations/${ORG_A}/device_control_records/agr-1`), { state: 'RESTRICTED' }));
+  });
+
+  it('blocks customers, other orgs, and clients from reading or writing device_commands and offline_release_tokens', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `organizations/${ORG_A}/device_commands/cmd-1`), {
+        commandId: 'cmd-1',
+        organizationId: ORG_A,
+        agreementId: 'agr-1',
+        action: 'RESTRICT_FULL',
+      });
+      await setDoc(doc(ctx.firestore(), `organizations/${ORG_A}/offline_release_tokens/tok-1`), {
+        tokenId: 'tok-1',
+        organizationId: ORG_A,
+        agreementId: 'agr-1',
+        action: 'RELEASE',
+      });
+    });
+
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+    const ownerADb = testEnv.authenticatedContext('owner-a', { email_verified: true }).firestore();
+    const ownerBDb = testEnv.authenticatedContext('owner-b', { email_verified: true }).firestore();
+
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/device_commands/cmd-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/device_commands/cmd-1`)));
+    await assertFails(getDoc(doc(ownerADb, `organizations/${ORG_A}/device_commands/cmd-1`)));
+    await assertFails(setDoc(doc(cust1Db, `organizations/${ORG_A}/device_commands/cmd-hack`), { action: 'UNLOCK' }));
+    await assertFails(setDoc(doc(ownerBDb, `organizations/${ORG_A}/device_commands/cmd-hack2`), { action: 'RESTRICT_FULL' }));
+    await assertFails(setDoc(doc(ownerADb, `organizations/${ORG_A}/device_commands/cmd-hack3`), { action: 'RESTRICT_FULL' }));
+
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/offline_release_tokens/tok-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/offline_release_tokens/tok-1`)));
+    await assertFails(getDoc(doc(ownerADb, `organizations/${ORG_A}/offline_release_tokens/tok-1`)));
+    await assertFails(setDoc(doc(cust1Db, `organizations/${ORG_A}/offline_release_tokens/tok-hack`), { action: 'RELEASE' }));
+  });
+
+  it('blocks customers, other orgs, and clients from reading or writing device_location_samples', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `organizations/${ORG_A}/device_location_samples/loc-1`), {
+        sampleId: 'loc-1',
+        organizationId: ORG_A,
+        agreementId: 'agr-1',
+        linkedUserId: 'user-cust-1',
+        latitude: 23.0225,
+        longitude: 72.5714,
+      });
+    });
+
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+    const cust2Db = testEnv.authenticatedContext('user-cust-2', { phone_number: '+919811112222' }).firestore();
+    const ownerBDb = testEnv.authenticatedContext('owner-b', { email_verified: true }).firestore();
+    const salesADb = testEnv.authenticatedContext('sales-a', { email_verified: true }).firestore();
+
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/device_location_samples/loc-1`)));
+    await assertFails(getDoc(doc(cust2Db, `organizations/${ORG_A}/device_location_samples/loc-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/device_location_samples/loc-1`)));
+    await assertFails(getDoc(doc(salesADb, `organizations/${ORG_A}/device_location_samples/loc-1`)));
+    await assertFails(setDoc(doc(cust1Db, `organizations/${ORG_A}/device_location_samples/loc-fake`), { latitude: 0 }));
+    await assertFails(setDoc(doc(ownerBDb, `organizations/${ORG_A}/device_location_samples/loc-fake2`), { latitude: 0 }));
+  });
+
+  it('protects approvals, alerts, notices, transition logs, health snapshots, ring audit logs, and cross-org Storage', async () => {
+    const bytes = new Uint8Array([137, 80, 78, 71]);
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await setDoc(doc(db, `organizations/${ORG_A}/full_restriction_approvals/apr-1`), {
+        requestId: 'apr-1', organizationId: ORG_A, status: 'PENDING',
+      });
+      await setDoc(doc(db, `organizations/${ORG_A}/state_transition_logs/tr-1`), {
+        logId: 'tr-1', organizationId: ORG_A, toState: 'ENROLLED',
+      });
+      await setDoc(doc(db, `organizations/${ORG_A}/device_admin_alerts/alt-1`), {
+        alertId: 'alt-1', organizationId: ORG_A, type: 'RELOCATION_ALERT',
+      });
+      await setDoc(doc(db, `organizations/${ORG_A}/device_health_snapshots/dev-1`), {
+        deviceId: 'dev-1', organizationId: ORG_A, appVersion: '1.0.0',
+      });
+      await setDoc(doc(db, `organizations/${ORG_A}/device_notices/ntc-1`), {
+        noticeId: 'ntc-1', organizationId: ORG_A, linkedUserId: 'user-cust-1', status: 'DELIVERED',
+      });
+      await setDoc(doc(db, `organizations/${ORG_A}/ring_audit_logs/rng-1`), {
+        logId: 'rng-1', organizationId: ORG_A, linkedUserId: 'user-cust-1', action: 'RING_STARTED',
+      });
+      await uploadBytes(
+        ref(ctx.storage(), `organizations/${ORG_A}/customers/cust-1/kyc/id.png`),
+        bytes,
+        { contentType: 'image/png' }
+      );
+    });
+
+    const ownerADb = testEnv.authenticatedContext('owner-a', { email_verified: true }).firestore();
+    const ownerBDb = testEnv.authenticatedContext('owner-b', { email_verified: true }).firestore();
+    const cust1Db = testEnv.authenticatedContext('user-cust-1', { phone_number: '+919876543210' }).firestore();
+    const salesADb = testEnv.authenticatedContext('sales-a', { email_verified: true }).firestore();
+    const ownerBStorage = testEnv.authenticatedContext('owner-b', { email_verified: true }).storage();
+
+    await assertSucceeds(getDoc(doc(ownerADb, `organizations/${ORG_A}/full_restriction_approvals/apr-1`)));
+    await assertSucceeds(getDoc(doc(ownerADb, `organizations/${ORG_A}/state_transition_logs/tr-1`)));
+    await assertSucceeds(getDoc(doc(ownerADb, `organizations/${ORG_A}/device_admin_alerts/alt-1`)));
+    await assertSucceeds(getDoc(doc(ownerADb, `organizations/${ORG_A}/device_health_snapshots/dev-1`)));
+    await assertSucceeds(getDoc(doc(cust1Db, `organizations/${ORG_A}/device_notices/ntc-1`)));
+    await assertSucceeds(getDoc(doc(cust1Db, `organizations/${ORG_A}/ring_audit_logs/rng-1`)));
+
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/full_restriction_approvals/apr-1`)));
+    await assertFails(getDoc(doc(salesADb, `organizations/${ORG_A}/full_restriction_approvals/apr-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/full_restriction_approvals/apr-1`)));
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/state_transition_logs/tr-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/state_transition_logs/tr-1`)));
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/device_admin_alerts/alt-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/device_admin_alerts/alt-1`)));
+    await assertFails(getDoc(doc(cust1Db, `organizations/${ORG_A}/device_health_snapshots/dev-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/device_notices/ntc-1`)));
+    await assertFails(getDoc(doc(ownerBDb, `organizations/${ORG_A}/ring_audit_logs/rng-1`)));
+
+    await assertFails(setDoc(doc(ownerADb, `organizations/${ORG_A}/full_restriction_approvals/apr-1`), { status: 'APPROVED' }));
+    await assertFails(setDoc(doc(ownerADb, `organizations/${ORG_A}/state_transition_logs/tr-hack`), { toState: 'RELEASED' }));
+    await assertFails(setDoc(doc(ownerADb, `organizations/${ORG_A}/ring_audit_logs/rng-hack`), { action: 'RING_STOPPED' }));
+
+    await assertFails(getBytes(ref(ownerBStorage, `organizations/${ORG_A}/customers/cust-1/kyc/id.png`)));
+  });
 });

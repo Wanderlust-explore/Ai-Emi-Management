@@ -1,0 +1,277 @@
+package `in`.emiguard.core.security
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Instant
+
+class DeviceControlRuntimeTest {
+
+    private class FakeClock(private var current: Instant) : ControlClock {
+        override fun now(): Instant = current
+        fun advanceSeconds(seconds: Long) {
+            current = current.plusSeconds(seconds)
+        }
+    }
+
+    private val testSecret = "test-device-control-hmac-secret-2026"
+
+    private fun allFlagsOnForTest() = EffectiveControlFlags(
+        masterEnabled = true,
+        lock = true,
+        location = true,
+        relocationAlert = true,
+        ring = true,
+        factoryResetBlock = true,
+        reminders = true
+    )
+
+    private fun signCommand(
+        clock: FakeClock,
+        action: DeviceCommandAction,
+        deviceId: String = "dev-1",
+        agreementId: String = "agr-1",
+        nonce: String = "nonce-${action.name}-1",
+        ttlSeconds: Long = 900L,
+        approverUid: String? = null
+    ): SignedDeviceCommand {
+        val now = clock.now()
+        val unsigned = SignedDeviceCommand(
+            commandId = "cmd-1",
+            agreementId = agreementId,
+            deviceId = deviceId,
+            action = action,
+            issuedAtIso = now.toString(),
+            expiresAtIso = now.plusSeconds(ttlSeconds).toString(),
+            nonce = nonce,
+            keyId = "test-k1",
+            issuerUid = "staff-1",
+            approverUid = approverUid,
+            signatureHex = ""
+        )
+        return unsigned.copy(
+            signatureHex = HmacCommandSigner.signHex(testSecret, unsigned.canonicalPayload())
+        )
+    }
+
+    @Test
+    fun allGeneratedFlagsDefaultToOffAndNeverBlockSafetyActions() {
+        assertFalse(GeneratedRestrictionConfig.REAL_DEVICE_RESTRICTIONS_ENABLED)
+        assertFalse(DeviceRestrictionPolicy.REAL_RESTRICTIONS_ENABLED)
+        for (flag in FinancingFeatureFlag.entries) {
+            assertFalse("Flag ${flag.key} must default false", GeneratedRestrictionConfig.featureDefault(flag))
+            assertFalse("Policy flag ${flag.key} must default false", DeviceRestrictionPolicy.isFeatureEnabled(flag))
+        }
+        assertTrue(DeviceRestrictionPolicy.isActionPermittedByFlags("UNLOCK"))
+        assertTrue(DeviceRestrictionPolicy.isActionPermittedByFlags("STOP_RING"))
+        assertTrue(DeviceRestrictionPolicy.isActionPermittedByFlags("RELEASE"))
+        assertFalse(DeviceRestrictionPolicy.isActionPermittedByFlags("RESTRICT_PARTIAL"))
+        assertFalse(DeviceRestrictionPolicy.isActionPermittedByFlags("RESTRICT_FULL"))
+        assertFalse(DeviceRestrictionPolicy.isActionPermittedByFlags("RING"))
+        assertFalse(DeviceRestrictionPolicy.isActionPermittedByFlags("ENABLE_LOCATION"))
+        assertFalse(DeviceRestrictionPolicy.isActionPermittedByFlags("BLOCK_FACTORY_RESET"))
+        assertFalse(DeviceRestrictionPolicy.isActionPermittedByFlags("REMIND"))
+    }
+
+    @Test
+    fun disableOnlyClampsCanNeverEnableFlagsAndMasterOffDisablesAll() {
+        val defaultFlags = EffectiveControlFlags()
+        val attemptEnable = defaultFlags.clampDisableOnly(
+            masterOverride = true,
+            lockOverride = true,
+            ringOverride = true
+        )
+        assertFalse(attemptEnable.masterEnabled)
+        assertFalse(attemptEnable.lock)
+        assertFalse(attemptEnable.ring)
+
+        val masterOff = allFlagsOnForTest().clampDisableOnly(masterOverride = false)
+        assertFalse(masterOff.isFeatureEnabled(FinancingFeatureFlag.LOCK))
+        assertFalse(masterOff.isFeatureEnabled(FinancingFeatureFlag.LOCATION))
+        assertFalse(masterOff.isFeatureEnabled(FinancingFeatureFlag.RING))
+        assertTrue(masterOff.isActionPermitted(DeviceCommandAction.UNLOCK))
+        assertTrue(masterOff.isActionPermitted(DeviceCommandAction.STOP_RING))
+        assertTrue(masterOff.isActionPermitted(DeviceCommandAction.RELEASE))
+    }
+
+    @Test
+    fun commandVerifierChecksSignatureExpiryReplayDeviceAndRelease() {
+        val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+        val verifier = CommandVerifier(clock, testSecret, "dev-1")
+        val flags = allFlagsOnForTest()
+
+        // Valid command accepted once
+        val valid = signCommand(clock, DeviceCommandAction.RESTRICT_PARTIAL, nonce = "n1")
+        assertEquals(CommandVerificationResult.Accepted, verifier.verify(valid, flags, isPermanentlyReleased = false))
+
+        // Replay blocked
+        val replay = verifier.verify(valid, flags, isPermanentlyReleased = false)
+        assertEquals(CommandVerificationResult.Rejected("REPLAY_DETECTED"), replay)
+
+        // Wrong device blocked
+        val wrongDevice = signCommand(clock, DeviceCommandAction.RESTRICT_PARTIAL, deviceId = "dev-99", nonce = "n2")
+        assertEquals(
+            CommandVerificationResult.Rejected("WRONG_DEVICE"),
+            verifier.verify(wrongDevice, flags, isPermanentlyReleased = false)
+        )
+
+        // Tampered signature blocked
+        val tampered = signCommand(clock, DeviceCommandAction.RESTRICT_PARTIAL, nonce = "n3")
+            .copy(signatureHex = "0".repeat(64))
+        assertEquals(
+            CommandVerificationResult.Rejected("INVALID_SIGNATURE"),
+            verifier.verify(tampered, flags, isPermanentlyReleased = false)
+        )
+
+        // Expired command blocked
+        val expiring = signCommand(clock, DeviceCommandAction.RESTRICT_PARTIAL, nonce = "n4", ttlSeconds = 60)
+        clock.advanceSeconds(61)
+        assertEquals(
+            CommandVerificationResult.Rejected("COMMAND_EXPIRED"),
+            verifier.verify(expiring, flags, isPermanentlyReleased = false)
+        )
+
+        // Permanently released blocks re-lock but allows RELEASE/UNLOCK
+        val relock = signCommand(clock, DeviceCommandAction.RESTRICT_FULL, nonce = "n5")
+        assertEquals(
+            CommandVerificationResult.Rejected("ALREADY_RELEASED"),
+            verifier.verify(relock, flags, isPermanentlyReleased = true)
+        )
+        val releaseAgain = signCommand(clock, DeviceCommandAction.RELEASE, nonce = "n6")
+        assertEquals(
+            CommandVerificationResult.Accepted,
+            verifier.verify(releaseAgain, EffectiveControlFlags(), isPermanentlyReleased = true)
+        )
+    }
+
+    @Test
+    fun offlineReleaseTokenEnforcesBindingSignatureExpiryAndSingleUse() {
+        val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+        val verifier = OfflineReleaseTokenVerifier(clock, testSecret, "dev-1", "agr-1")
+        val unsigned = OfflineReleaseToken(
+            tokenId = "off-1",
+            agreementId = "agr-1",
+            deviceId = "dev-1",
+            issuedAtIso = clock.now().toString(),
+            expiresAtIso = clock.now().plusSeconds(3600).toString(),
+            nonce = "off-nonce-1",
+            keyId = "test-k1",
+            signatureHex = ""
+        )
+        val token = unsigned.copy(
+            signatureHex = HmacCommandSigner.signHex(testSecret, unsigned.canonicalPayload())
+        )
+        assertEquals(
+            CommandVerificationResult.Rejected("WRONG_DEVICE"),
+            verifier.verify(token.copy(deviceId = "dev-other"))
+        )
+        assertEquals(
+            CommandVerificationResult.Rejected("WRONG_AGREEMENT"),
+            verifier.verify(token.copy(agreementId = "agr-other"))
+        )
+        assertEquals(
+            CommandVerificationResult.Rejected("INVALID_SIGNATURE"),
+            verifier.verify(token.copy(signatureHex = "a".repeat(64)))
+        )
+        assertEquals(CommandVerificationResult.Accepted, verifier.verify(token))
+        assertEquals(CommandVerificationResult.Rejected("TOKEN_ALREADY_USED"), verifier.verify(token))
+
+        val expiredUnsigned = unsigned.copy(
+            nonce = "off-nonce-2",
+            expiresAtIso = clock.now().minusSeconds(10).toString()
+        )
+        val expiredToken = expiredUnsigned.copy(
+            signatureHex = HmacCommandSigner.signHex(testSecret, expiredUnsigned.canonicalPayload())
+        )
+        assertEquals(CommandVerificationResult.Rejected("TOKEN_EXPIRED"), verifier.verify(expiredToken))
+    }
+
+    @Test
+    fun locationRequiresConsentAndVisibleNotificationAndPrunesByTtl() {
+        val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+        val location = FakeLocationPrivacyController(clock, retentionHours = 72)
+        val flags = allFlagsOnForTest()
+
+        assertNull(location.recordSample("agr-1", "dev-1", 19.07, 72.87, 15f, consentCaptured = false, visibleNotificationActive = true, flags = flags))
+        assertNull(location.recordSample("agr-1", "dev-1", 19.07, 72.87, 15f, consentCaptured = true, visibleNotificationActive = false, flags = flags))
+        assertNotNull(location.recordSample("agr-1", "dev-1", 19.07, 72.87, 15f, consentCaptured = true, visibleNotificationActive = true, flags = flags))
+        assertEquals(1, location.activeSamples().size)
+
+        clock.advanceSeconds(72 * 3600L)
+        assertEquals(1, location.pruneExpired())
+        assertEquals(0, location.activeSamples().size)
+    }
+
+    @Test
+    fun ringSupportsCustomerAndAuthorizedAdminAtCustomerRequestWithAuditLogAndRebootReconciler() {
+        val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+        val location = FakeLocationPrivacyController(clock)
+        val ring = FakeCustomerRingController(clock, maxDurationSeconds = 120)
+        val reconciler = RebootReconciler(location, ring)
+        val flags = allFlagsOnForTest()
+
+        assertFalse(ring.startCustomerRing(requestedByCustomer = false, flags = flags, actorUid = "collector-1", isAuthorizedAdmin = false))
+        assertFalse(ring.startCustomerRing(requestedByCustomer = false, flags = flags, actorUid = "owner-1", isAuthorizedAdmin = true, reason = "Collections call"))
+        assertFalse(ring.startCustomerRing(requestedByCustomer = true, flags = flags, actorUid = "owner-1", isAuthorizedAdmin = true, reason = ""))
+        assertTrue(ring.startCustomerRing(requestedByCustomer = true, flags = flags, actorUid = "owner-1", isAuthorizedAdmin = true, reason = "Customer called support: phone misplaced"))
+        assertTrue(ring.isRinging)
+        ring.stopRing(actorUid = "customer", isAuthorizedAdmin = false, reason = "Found phone")
+        assertFalse(ring.isRinging)
+
+        assertTrue(ring.startCustomerRing(requestedByCustomer = true, flags = flags))
+        ring.stopRing(actorUid = "owner-1", isAuthorizedAdmin = true, reason = "Customer asked admin to stop")
+        assertFalse(ring.isRinging)
+        assertEquals(4, ring.auditLog.size)
+
+        assertTrue(ring.startCustomerRing(requestedByCustomer = true, flags = flags))
+        val active = mutableSetOf(
+            ActiveRestrictionKind.FULL_LOCK,
+            ActiveRestrictionKind.LOCATION_TRACKING,
+            ActiveRestrictionKind.RINGING,
+            ActiveRestrictionKind.FACTORY_RESET_BLOCK
+        )
+
+        clock.advanceSeconds(125)
+        val report = reconciler.reconcile(
+            state = DeviceControlState.RESTRICTED,
+            activeRestrictions = active,
+            flags = EffectiveControlFlags()
+        )
+        assertTrue(report.ringAutoStopped)
+        assertFalse(ring.isRinging)
+        assertTrue(report.liftedActions.contains(DeviceCommandAction.UNLOCK))
+        assertTrue(report.liftedActions.contains(DeviceCommandAction.STOP_LOCATION))
+        assertTrue(report.liftedActions.contains(DeviceCommandAction.CLEAR_FACTORY_RESET_BLOCK))
+        assertTrue(active.isEmpty())
+    }
+
+    @Test
+    fun fakeProviderBlocksFactoryResetWithoutAuthorityAndHandlesRelease() {
+        val clock = FakeClock(Instant.parse("2026-12-24T00:00:00Z"))
+        val normal = FakeDeviceControlProvider(DeviceAuthorityMode.NORMAL_APP)
+        val blockCmd = signCommand(clock, DeviceCommandAction.BLOCK_FACTORY_RESET, nonce = "fr-1")
+        assertTrue(normal.apply(blockCmd).isFailure)
+
+        val oem = FakeDeviceControlProvider(DeviceAuthorityMode.AUTHORIZED_OEM_FINANCING)
+        assertTrue(oem.apply(blockCmd).isSuccess)
+        assertTrue(oem.activeRestrictions.contains(ActiveRestrictionKind.FACTORY_RESET_BLOCK))
+
+        val releaseCmd = signCommand(clock, DeviceCommandAction.RELEASE, nonce = "rel-1")
+        assertTrue(oem.apply(releaseCmd).isSuccess)
+        assertTrue(oem.activeRestrictions.isEmpty())
+        assertTrue(oem.managementRelinquished)
+    }
+
+    @Test
+    fun essentialServicesListAlwaysIncludesEmergencyCalls() {
+        assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("EMERGENCY_CALLS"))
+        assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("SOS_ALERTS"))
+        assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("INCOMING_CALLS"))
+        assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("SMS_BASIC"))
+        assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("PAYMENT_ACCESS"))
+        assertTrue(EssentialServices.ALWAYS_ALLOWED.contains("SUPPORT_ACCESS"))
+    }
+}

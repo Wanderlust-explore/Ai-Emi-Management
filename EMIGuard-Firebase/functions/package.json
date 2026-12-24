@@ -8,10 +8,11 @@
   },
   "main": "lib/index.js",
   "scripts": {
-    "build": "tsc",
-    "test": "tsc && node --test lib/test/emi-and-backend.test.js lib/test/compatibility-and-safety.test.js",
+    "sync-flags": "node scripts/sync-restriction-config.js",
+    "build": "node scripts/sync-restriction-config.js && tsc",
+    "test": "node scripts/sync-restriction-config.js && tsc && node --test lib/test/emi-and-backend.test.js lib/test/compatibility-and-safety.test.js lib/test/device-controls.test.js",
     "serve": "npm run build && firebase emulators:start --only functions",
-    "lint": "tsc --noEmit"
+    "lint": "node scripts/sync-restriction-config.js && tsc --noEmit"
   },
   "dependencies": {
     "firebase-admin": "^13.0.1",

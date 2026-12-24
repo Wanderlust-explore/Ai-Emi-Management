@@ -38,11 +38,16 @@ jobs:
       - name: Verify safety kill switches remain disabled
         run: |
           python3 - <<'PY'
+          import json
           from pathlib import Path
-          kt = Path("core-security/src/main/kotlin/in/emiguard/core/security/FinancingProviderAndSecurity.kt").read_text()
-          ts = Path("functions/src/financingProvider.ts").read_text()
-          assert "REAL_RESTRICTIONS_ENABLED: Boolean = false" in kt, "Android REAL_RESTRICTIONS_ENABLED must remain false"
-          assert "REAL_DEVICE_RESTRICTIONS_ENABLED = false" in ts, "Backend REAL_DEVICE_RESTRICTIONS_ENABLED must remain false"
+          cfg = json.loads(Path("shared/device-restriction-config.json").read_text())
+          assert cfg["realDeviceRestrictionsEnabled"] is False, "Master flag must remain false"
+          for name, val in cfg["features"].items():
+              assert val is False, f"Feature flag {name} must remain false"
+          kt = Path("core-security/src/main/kotlin/in/emiguard/core/security/GeneratedRestrictionConfig.kt").read_text()
+          ts = Path("functions/src/generatedRestrictionConfig.ts").read_text()
+          assert "REAL_DEVICE_RESTRICTIONS_ENABLED: Boolean = false" in kt
+          assert "realDeviceRestrictionsEnabled: false" in ts
           print("SAFETY_KILL_SWITCHES_OK")
           PY
 

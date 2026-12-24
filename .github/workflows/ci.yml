@@ -22,6 +22,7 @@ permissions:
 
 env:
   JAVA_VERSION: "17"
+  JAVA_EMULATOR_VERSION: "21"
   GRADLE_VERSION: "8.11.1"
   ANDROID_COMPILE_SDK: "35"
   ANDROID_BUILD_TOOLS: "35.0.0"
@@ -56,11 +57,11 @@ jobs:
           cache: npm
           cache-dependency-path: EMIGuard-Firebase/functions/package-lock.json
 
-      - name: Setup Java 17 (required by Firebase Emulator Suite)
+      - name: Setup Java 21 (required by Firebase CLI 15 & Emulator Suite)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: ${{ env.JAVA_VERSION }}
+          java-version: ${{ env.JAVA_EMULATOR_VERSION }}
 
       - name: Install Cloud Functions dependencies
         working-directory: EMIGuard-Firebase/functions
@@ -76,9 +77,11 @@ jobs:
           mkdir -p test-results
           npm test 2>&1 | tee test-results/node-test-output.txt
 
-      - name: Verify App Check policy and safety kill switches
+      - name: Verify App Check policy, safety kill switches, and generated config sync
         working-directory: EMIGuard-Firebase/functions
         run: |
+          node scripts/sync-restriction-config.js
+          git diff --exit-code -- src/generatedRestrictionConfig.ts ../core-security/src/main/kotlin/in/emiguard/core/security/GeneratedRestrictionConfig.kt
           node -e "
             const fs = require('fs');
             process.env.FIREBASE_CONFIG = JSON.stringify({ projectId: 'demo-emiguard', storageBucket: 'demo-emiguard.appspot.com' });
@@ -86,10 +89,15 @@ jobs:
             process.env.NODE_ENV = 'production';
             const { shouldEnforceAppCheck } = require('./lib/src/index');
             if (shouldEnforceAppCheck(process.env) !== true) throw new Error('App Check bypass detected');
-            const fp = fs.readFileSync('src/financingProvider.ts', 'utf8');
-            if (!fp.includes('REAL_DEVICE_RESTRICTIONS_ENABLED = false')) throw new Error('Backend kill switch altered');
-            const kt = fs.readFileSync('../core-security/src/main/kotlin/in/emiguard/core/security/FinancingProviderAndSecurity.kt', 'utf8');
-            if (!kt.includes('REAL_RESTRICTIONS_ENABLED: Boolean = false')) throw new Error('Android kill switch altered');
+            const cfg = JSON.parse(fs.readFileSync('../shared/device-restriction-config.json', 'utf8'));
+            if (cfg.realDeviceRestrictionsEnabled !== false) throw new Error('Master kill switch altered');
+            for (const [k, v] of Object.entries(cfg.features)) {
+              if (v !== false) throw new Error('Feature flag ' + k + ' altered');
+            }
+            const ts = fs.readFileSync('src/generatedRestrictionConfig.ts', 'utf8');
+            if (!ts.includes('realDeviceRestrictionsEnabled: false')) throw new Error('Generated TS kill switch altered');
+            const kt = fs.readFileSync('../core-security/src/main/kotlin/in/emiguard/core/security/GeneratedRestrictionConfig.kt', 'utf8');
+            if (!kt.includes('REAL_DEVICE_RESTRICTIONS_ENABLED: Boolean = false')) throw new Error('Generated Kotlin kill switch altered');
             console.log('SECURITY_INVARIANTS_OK');
           "
 

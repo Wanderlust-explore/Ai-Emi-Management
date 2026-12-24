@@ -24,10 +24,70 @@ interface FinancingProviderAdapter {
 }
 
 object DeviceRestrictionPolicy {
-    const val REAL_RESTRICTIONS_ENABLED: Boolean = false
-    const val REQUIRE_DOCUMENTED_PLATFORM_AUTHORIZATION: Boolean = true
-    const val REQUIRE_EXPLICIT_CUSTOMER_CONSENT: Boolean = true
-    const val EMERGENCY_ACCESS_ALWAYS_ALLOWED: Boolean = true
+    val REAL_RESTRICTIONS_ENABLED: Boolean =
+        GeneratedRestrictionConfig.REAL_DEVICE_RESTRICTIONS_ENABLED &&
+            BuildConfig.REAL_DEVICE_RESTRICTIONS_ENABLED
+    val REQUIRE_DOCUMENTED_PLATFORM_AUTHORIZATION: Boolean =
+        GeneratedRestrictionConfig.REQUIRE_DOCUMENTED_PLATFORM_AUTHORIZATION &&
+            BuildConfig.REQUIRE_DOCUMENTED_PLATFORM_AUTHORIZATION
+    val REQUIRE_EXPLICIT_CUSTOMER_CONSENT: Boolean =
+        GeneratedRestrictionConfig.REQUIRE_EXPLICIT_CUSTOMER_CONSENT &&
+            BuildConfig.REQUIRE_EXPLICIT_CUSTOMER_CONSENT
+    val EMERGENCY_ACCESS_ALWAYS_ALLOWED: Boolean =
+        GeneratedRestrictionConfig.EMERGENCY_ACCESS_ALWAYS_ALLOWED &&
+            BuildConfig.EMERGENCY_ACCESS_ALWAYS_ALLOWED
+    val PROVIDER_MODE: String =
+        if (REAL_RESTRICTIONS_ENABLED) GeneratedRestrictionConfig.PROVIDER_MODE else "SIMULATED_ONLY"
+
+    fun isFeatureEnabled(flag: FinancingFeatureFlag): Boolean {
+        val buildFlag = when (flag) {
+            FinancingFeatureFlag.LOCK -> BuildConfig.FLAG_LOCK
+            FinancingFeatureFlag.LOCATION -> BuildConfig.FLAG_LOCATION
+            FinancingFeatureFlag.RELOCATION_ALERT -> BuildConfig.FLAG_RELOCATION_ALERT
+            FinancingFeatureFlag.RING -> BuildConfig.FLAG_RING
+            FinancingFeatureFlag.FACTORY_RESET_BLOCK -> BuildConfig.FLAG_FACTORY_RESET_BLOCK
+            FinancingFeatureFlag.REMINDERS -> BuildConfig.FLAG_REMINDERS
+        }
+        return REAL_RESTRICTIONS_ENABLED &&
+            GeneratedRestrictionConfig.featureDefault(flag) &&
+            buildFlag
+    }
+
+    /**
+     * Safety invariant: UNLOCK, STOP_RING, RELEASE, STOP_LOCATION, and
+     * CLEAR_FACTORY_RESET_BLOCK are NEVER blocked by feature flags.
+     */
+    fun isActionPermittedByFlags(action: String): Boolean = when (action) {
+        "UNLOCK", "STOP_RING", "RELEASE", "STOP_LOCATION", "CLEAR_FACTORY_RESET_BLOCK" -> true
+        "REMIND", "NOTICE" -> isFeatureEnabled(FinancingFeatureFlag.REMINDERS)
+        "RESTRICT_PARTIAL", "RESTRICT_FULL" -> isFeatureEnabled(FinancingFeatureFlag.LOCK)
+        "ENABLE_LOCATION" -> isFeatureEnabled(FinancingFeatureFlag.LOCATION)
+        "RELOCATION_ALERT" -> isFeatureEnabled(FinancingFeatureFlag.RELOCATION_ALERT)
+        "RING" -> isFeatureEnabled(FinancingFeatureFlag.RING)
+        "BLOCK_FACTORY_RESET" -> isFeatureEnabled(FinancingFeatureFlag.FACTORY_RESET_BLOCK)
+        else -> false
+    }
+
+    fun computeRequiredLiftActions(
+        activeRestrictions: Collection<String>,
+        flagLookup: (FinancingFeatureFlag) -> Boolean = ::isFeatureEnabled
+    ): List<String> = buildList {
+        if (
+            (activeRestrictions.contains("PARTIAL_LOCK") || activeRestrictions.contains("FULL_LOCK")) &&
+            !flagLookup(FinancingFeatureFlag.LOCK)
+        ) {
+            add("UNLOCK")
+        }
+        if (activeRestrictions.contains("LOCATION_TRACKING") && !flagLookup(FinancingFeatureFlag.LOCATION)) {
+            add("STOP_LOCATION")
+        }
+        if (activeRestrictions.contains("RINGING") && !flagLookup(FinancingFeatureFlag.RING)) {
+            add("STOP_RING")
+        }
+        if (activeRestrictions.contains("FACTORY_RESET_BLOCK") && !flagLookup(FinancingFeatureFlag.FACTORY_RESET_BLOCK)) {
+            add("CLEAR_FACTORY_RESET_BLOCK")
+        }
+    }
 }
 
 @Singleton

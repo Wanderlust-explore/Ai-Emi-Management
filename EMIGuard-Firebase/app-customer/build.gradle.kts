@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -19,7 +21,19 @@ android {
         versionCode = 1
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        buildConfigField("boolean", "REAL_DEVICE_RESTRICTIONS_ENABLED", "false")
+        @Suppress("UNCHECKED_CAST")
+        val restrictionConfig = JsonSlurper()
+            .parse(rootProject.file("shared/device-restriction-config.json")) as Map<String, Any>
+        val jsonMaster = restrictionConfig["realDeviceRestrictionsEnabled"] as Boolean
+        val propOverride = (findProperty("REAL_DEVICE_RESTRICTIONS_ENABLED") as String?)?.trim()?.lowercase()
+        val realRestrictionsEnabled = if (!jsonMaster) {
+            "false"
+        } else if (propOverride == "false" || propOverride == "0" || propOverride == "off") {
+            "false"
+        } else {
+            "true"
+        }
+        buildConfigField("boolean", "REAL_DEVICE_RESTRICTIONS_ENABLED", realRestrictionsEnabled)
     }
 
     flavorDimensions += "env"

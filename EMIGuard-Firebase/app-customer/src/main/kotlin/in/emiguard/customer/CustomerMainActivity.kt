@@ -96,6 +96,7 @@ import `in`.emiguard.core.model.ProviderStatusInfo
 import `in`.emiguard.core.model.ThemeMode
 import `in`.emiguard.core.model.UserTenantLink
 import `in`.emiguard.core.network.NetworkMonitor
+import `in`.emiguard.core.security.DeviceControlState
 import `in`.emiguard.core.security.DeviceRestrictionPolicy
 import `in`.emiguard.feature.auth.AuthViewModel
 import `in`.emiguard.feature.auth.EmailVerificationScreen
@@ -472,6 +473,9 @@ class CustomerMainActivity : ComponentActivity() {
                         }
                     }
                     var activeTab by remember { mutableStateOf(CustomerTab.HOME) }
+                    var showDeviceControls by remember { mutableStateOf(false) }
+                    var locationConsentGranted by remember { mutableStateOf(false) }
+                    var isRingingSimulated by remember { mutableStateOf(false) }
                     val tabLabel: @Composable (CustomerTab) -> String = { tab ->
                         when (tab) {
                             CustomerTab.HOME -> stringResource(R.string.tab_home)
@@ -499,7 +503,49 @@ class CustomerMainActivity : ComponentActivity() {
                                 )
                             }
                             Box(modifier = Modifier.weight(1f)) {
-                                when (activeTab) {
+                                val primaryAgr = uiState.agreements.firstOrNull()
+                                if (showDeviceControls && primaryAgr != null) {
+                                    val derivedState = when {
+                                        primaryAgr.status == AgreementStatus.COMPLETED && primaryAgr.outstandingPaise <= 0L ->
+                                            DeviceControlState.RELEASED
+                                        uiState.disputes.any { it.status == "OPEN" } ->
+                                            DeviceControlState.DISPUTE_PAUSED
+                                        primaryAgr.status == AgreementStatus.OVERDUE ->
+                                            DeviceControlState.OVERDUE
+                                        uiState.providerStatus?.consentCaptured == true ->
+                                            DeviceControlState.ENROLLED
+                                        else -> DeviceControlState.CONSENT_PENDING
+                                    }
+                                    CustomerFinancingControlScreen(
+                                        agreement = primaryAgr,
+                                        controlState = derivedState,
+                                        dpd = if (primaryAgr.status == AgreementStatus.OVERDUE) 1 else 0,
+                                        activeRestrictions = emptyList(),
+                                        restrictionReason = uiState.providerStatus?.note,
+                                        locationConsentGranted = locationConsentGranted,
+                                        isRinging = isRingingSimulated,
+                                        onBack = { showDeviceControls = false },
+                                        onPayNow = {
+                                            showDeviceControls = false
+                                            activeTab = CustomerTab.PAYMENTS
+                                        },
+                                        onRaiseDispute = {
+                                            showDeviceControls = false
+                                            activeTab = CustomerTab.SUPPORT
+                                        },
+                                        onStartRing = {
+                                            if (DeviceRestrictionPolicy.isActionPermittedByFlags("RING")) {
+                                                isRingingSimulated = true
+                                            }
+                                        },
+                                        onStopRing = { isRingingSimulated = false },
+                                        onToggleLocationConsent = { granted -> locationConsentGranted = granted },
+                                        onSubmitOfflineReleaseToken = { _ ->
+                                            // Verified server-side / offline HMAC verifier before state change
+                                            vm.clearMessage()
+                                        }
+                                    )
+                                } else when (activeTab) {
                                     CustomerTab.HOME -> CustomerHomeContent(
                                         orgId = uiState.orgId,
                                         agreements = uiState.agreements,
@@ -507,6 +553,7 @@ class CustomerMainActivity : ComponentActivity() {
                                         providerStatus = uiState.providerStatus,
                                         isLoading = uiState.isLoading,
                                         onViewSchedule = { activeTab = CustomerTab.INSTALLMENTS },
+                                        onOpenDeviceControls = { showDeviceControls = true },
                                         onRequestStatement = { agrId -> vm.requestDocument(agrId, DocumentKind.ACCOUNT_STATEMENT) }
                                     )
                                     CustomerTab.INSTALLMENTS -> CustomerInstallmentsContent(
@@ -607,6 +654,7 @@ private fun CustomerHomeContent(
     providerStatus: ProviderStatusInfo?,
     isLoading: Boolean,
     onViewSchedule: () -> Unit,
+    onOpenDeviceControls: () -> Unit,
     onRequestStatement: (String) -> Unit
 ) {
     if (isLoading && agreements.isEmpty()) {
@@ -685,6 +733,11 @@ private fun CustomerHomeContent(
             ) {
                 Text("View Installment Schedule")
             }
+            Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
+            OutlinedButton(
+                onClick = onOpenDeviceControls,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("Device & Financing Controls") }
             Spacer(modifier = Modifier.height(EmiGuardSpacing.Sm))
             OutlinedButton(
                 onClick = { onRequestStatement(primary.agreementId) },

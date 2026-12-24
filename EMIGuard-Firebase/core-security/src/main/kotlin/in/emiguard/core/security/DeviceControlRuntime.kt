@@ -1,0 +1,512 @@
+package `in`.emiguard.core.security
+
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.time.Instant
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Clock abstraction for deterministic unit testing (e.g., DPD 29/30/59/60, ring timeout, TTL).
+ */
+interface ControlClock {
+    fun now(): Instant
+}
+
+object SystemControlClock : ControlClock {
+    override fun now(): Instant = Instant.now()
+}
+
+/**
+ * Mutable snapshot of effective runtime flags (strictly disable-only:
+ * callers may only pass false to disable a feature already enabled by config).
+ */
+data class EffectiveControlFlags(
+    val masterEnabled: Boolean = DeviceRestrictionPolicy.REAL_RESTRICTIONS_ENABLED,
+    val lock: Boolean = DeviceRestrictionPolicy.isFeatureEnabled(FinancingFeatureFlag.LOCK),
+    val location: Boolean = DeviceRestrictionPolicy.isFeatureEnabled(FinancingFeatureFlag.LOCATION),
+    val relocationAlert: Boolean = DeviceRestrictionPolicy.isFeatureEnabled(FinancingFeatureFlag.RELOCATION_ALERT),
+    val ring: Boolean = DeviceRestrictionPolicy.isFeatureEnabled(FinancingFeatureFlag.RING),
+    val factoryResetBlock: Boolean = DeviceRestrictionPolicy.isFeatureEnabled(FinancingFeatureFlag.FACTORY_RESET_BLOCK),
+    val reminders: Boolean = DeviceRestrictionPolicy.isFeatureEnabled(FinancingFeatureFlag.REMINDERS)
+) {
+    fun isFeatureEnabled(flag: FinancingFeatureFlag): Boolean {
+        if (!masterEnabled) return false
+        return when (flag) {
+            FinancingFeatureFlag.LOCK -> lock
+            FinancingFeatureFlag.LOCATION -> location
+            FinancingFeatureFlag.RELOCATION_ALERT -> relocationAlert
+            FinancingFeatureFlag.RING -> ring
+            FinancingFeatureFlag.FACTORY_RESET_BLOCK -> factoryResetBlock
+            FinancingFeatureFlag.REMINDERS -> reminders
+        }
+    }
+
+    fun isActionPermitted(action: DeviceCommandAction): Boolean {
+        if (action.isUnblockableSafetyAction) return true
+        return when (action) {
+            DeviceCommandAction.REMIND, DeviceCommandAction.NOTICE ->
+                isFeatureEnabled(FinancingFeatureFlag.REMINDERS)
+            DeviceCommandAction.RESTRICT_PARTIAL, DeviceCommandAction.RESTRICT_FULL ->
+                isFeatureEnabled(FinancingFeatureFlag.LOCK)
+            DeviceCommandAction.ENABLE_LOCATION ->
+                isFeatureEnabled(FinancingFeatureFlag.LOCATION)
+            DeviceCommandAction.RING ->
+                isFeatureEnabled(FinancingFeatureFlag.RING)
+            DeviceCommandAction.BLOCK_FACTORY_RESET ->
+                isFeatureEnabled(FinancingFeatureFlag.FACTORY_RESET_BLOCK)
+            else -> false
+        }
+    }
+
+    /**
+     * Disable-only clamp: an external env/remote override can NEVER turn a flag ON.
+     */
+    fun clampDisableOnly(
+        masterOverride: Boolean = true,
+        lockOverride: Boolean = true,
+        locationOverride: Boolean = true,
+        relocationOverride: Boolean = true,
+        ringOverride: Boolean = true,
+        factoryResetOverride: Boolean = true,
+        remindersOverride: Boolean = true
+    ): EffectiveControlFlags = EffectiveControlFlags(
+        masterEnabled = masterEnabled && masterOverride,
+        lock = lock && lockOverride,
+        location = location && locationOverride,
+        relocationAlert = relocationAlert && relocationOverride,
+        ring = ring && ringOverride,
+        factoryResetBlock = factoryResetBlock && factoryResetOverride,
+        reminders = reminders && remindersOverride
+    )
+}
+
+object HmacCommandSigner {
+    private val HEX_64 = Regex("^[0-9a-fA-F]{64}$")
+
+    fun signHex(secret: String, canonicalPayload: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+        val digest = mac.doFinal(canonicalPayload.toByteArray(StandardCharsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    fun verifyHex(secret: String, canonicalPayload: String, providedHex: String): Boolean {
+        if (!HEX_64.matches(providedHex)) return false
+        val expected = hexToBytes(signHex(secret, canonicalPayload))
+        val provided = hexToBytes(providedHex)
+        return MessageDigest.isEqual(expected, provided)
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+}
+
+sealed class CommandVerificationResult {
+    data object Accepted : CommandVerificationResult()
+    data class Rejected(val reason: String) : CommandVerificationResult()
+}
+
+/**
+ * Device-side verifier for backend-signed financing control commands.
+ * Enforces: device binding, nonce replay protection, expiry window,
+ * constant-time HMAC-SHA256 check, permanently-released guard, and
+ * disable-only flag checks (never blocking UNLOCK/STOP_RING/RELEASE/STOP_LOCATION/CLEAR_FACTORY_RESET_BLOCK).
+ */
+class CommandVerifier(
+    private val clock: ControlClock,
+    private val signingSecret: String,
+    private val expectedDeviceId: String,
+    private val consumedNonces: MutableSet<String> = mutableSetOf()
+) {
+    fun verify(
+        cmd: SignedDeviceCommand,
+        flags: EffectiveControlFlags,
+        isPermanentlyReleased: Boolean
+    ): CommandVerificationResult {
+        if (cmd.deviceId != expectedDeviceId) {
+            return CommandVerificationResult.Rejected("WRONG_DEVICE")
+        }
+        if (consumedNonces.contains(cmd.nonce)) {
+            return CommandVerificationResult.Rejected("REPLAY_DETECTED")
+        }
+        val expiresAt = runCatching { Instant.parse(cmd.expiresAtIso) }.getOrNull()
+            ?: return CommandVerificationResult.Rejected("INVALID_EXPIRY")
+        if (clock.now().isAfter(expiresAt)) {
+            return CommandVerificationResult.Rejected("COMMAND_EXPIRED")
+        }
+        if (!HmacCommandSigner.verifyHex(signingSecret, cmd.canonicalPayload(), cmd.signatureHex)) {
+            return CommandVerificationResult.Rejected("INVALID_SIGNATURE")
+        }
+        if (isPermanentlyReleased && !cmd.action.isUnblockableSafetyAction) {
+            return CommandVerificationResult.Rejected("ALREADY_RELEASED")
+        }
+        if (!flags.isActionPermitted(cmd.action)) {
+            return CommandVerificationResult.Rejected("FLAG_DISABLED")
+        }
+        consumedNonces.add(cmd.nonce)
+        return CommandVerificationResult.Accepted
+    }
+}
+
+/**
+ * Verifies signed offline release tokens for zero-connectivity device release.
+ * Tokens are bound to agreementId + deviceId, expire cleanly, and are single-use.
+ */
+class OfflineReleaseTokenVerifier(
+    private val clock: ControlClock,
+    private val signingSecret: String,
+    private val expectedDeviceId: String,
+    private val expectedAgreementId: String,
+    private val consumedNonces: MutableSet<String> = mutableSetOf()
+) {
+    fun verify(token: OfflineReleaseToken): CommandVerificationResult {
+        if (token.action != "RELEASE") {
+            return CommandVerificationResult.Rejected("INVALID_ACTION")
+        }
+        if (token.deviceId != expectedDeviceId) {
+            return CommandVerificationResult.Rejected("WRONG_DEVICE")
+        }
+        if (token.agreementId != expectedAgreementId) {
+            return CommandVerificationResult.Rejected("WRONG_AGREEMENT")
+        }
+        if (consumedNonces.contains(token.nonce)) {
+            return CommandVerificationResult.Rejected("TOKEN_ALREADY_USED")
+        }
+        val expiresAt = runCatching { Instant.parse(token.expiresAtIso) }.getOrNull()
+            ?: return CommandVerificationResult.Rejected("INVALID_EXPIRY")
+        if (clock.now().isAfter(expiresAt)) {
+            return CommandVerificationResult.Rejected("TOKEN_EXPIRED")
+        }
+        if (!HmacCommandSigner.verifyHex(signingSecret, token.canonicalPayload(), token.signatureHex)) {
+            return CommandVerificationResult.Rejected("INVALID_SIGNATURE")
+        }
+        consumedNonces.add(token.nonce)
+        return CommandVerificationResult.Accepted
+    }
+}
+
+/**
+ * Privacy-preserving location controller:
+ * - Requires feature flag ON (master AND location)
+ * - Requires explicit customer consent
+ * - Requires a visible foreground notification
+ * - Automatically prunes samples past short retention TTL
+ */
+interface LocationPrivacyController {
+    fun recordSample(
+        agreementId: String,
+        deviceId: String,
+        latitude: Double,
+        longitude: Double,
+        accuracyMeters: Float,
+        consentCaptured: Boolean,
+        visibleNotificationActive: Boolean,
+        flags: EffectiveControlFlags
+    ): LocationSampleRecord?
+
+    fun stopTracking()
+    fun pruneExpired(): Int
+    fun activeSamples(): List<LocationSampleRecord>
+}
+
+class FakeLocationPrivacyController(
+    private val clock: ControlClock,
+    private val retentionHours: Long = GeneratedRestrictionConfig.LOCATION_RETENTION_HOURS.toLong()
+) : LocationPrivacyController {
+    private val samples = mutableListOf<LocationSampleRecord>()
+    var isTrackingActive: Boolean = false
+        private set
+
+    override fun recordSample(
+        agreementId: String,
+        deviceId: String,
+        latitude: Double,
+        longitude: Double,
+        accuracyMeters: Float,
+        consentCaptured: Boolean,
+        visibleNotificationActive: Boolean,
+        flags: EffectiveControlFlags
+    ): LocationSampleRecord? {
+        if (!flags.isFeatureEnabled(FinancingFeatureFlag.LOCATION)) return null
+        if (!consentCaptured || !visibleNotificationActive) return null
+        val now = clock.now()
+        val rec = LocationSampleRecord(
+            sampleId = "loc_${samples.size + 1}",
+            agreementId = agreementId,
+            deviceId = deviceId,
+            latitude = latitude,
+            longitude = longitude,
+            accuracyMeters = accuracyMeters,
+            capturedAtIso = now.toString(),
+            expiresAtIso = now.plusSeconds(retentionHours * 3600L).toString(),
+            consentCaptured = true,
+            visibleNotificationActive = true
+        )
+        samples.add(rec)
+        isTrackingActive = true
+        return rec
+    }
+
+    override fun stopTracking() {
+        isTrackingActive = false
+    }
+
+    override fun pruneExpired(): Int {
+        val now = clock.now()
+        val before = samples.size
+        samples.removeAll { !Instant.parse(it.expiresAtIso).isAfter(now) }
+        return before - samples.size
+    }
+
+    override fun activeSamples(): List<LocationSampleRecord> = samples.toList()
+}
+
+/**
+ * Audit record for ring start/stop events.
+ */
+data class RingAuditEntry(
+    val action: String,
+    val actorUid: String,
+    val isAuthorizedAdmin: Boolean,
+    val customerRequested: Boolean,
+    val reason: String,
+    val timestampIso: String
+)
+
+/**
+ * Lost-device ring controller with automatic timeout.
+ * Allowed starters: linked customer, OR authorized admin strictly at the customer's logged request.
+ * Allowed stoppers: either side (customer or authorized admin) or automatic timeout.
+ */
+interface CustomerRingController {
+    val isRinging: Boolean
+    val autoStopAt: Instant?
+    val auditLog: List<RingAuditEntry>
+    fun startCustomerRing(
+        requestedByCustomer: Boolean,
+        flags: EffectiveControlFlags,
+        actorUid: String = "customer",
+        isAuthorizedAdmin: Boolean = false,
+        reason: String = "Customer requested lost-device ring"
+    ): Boolean
+    fun stopRing(actorUid: String = "customer", isAuthorizedAdmin: Boolean = false, reason: String = "Stopped")
+    fun checkAutoTimeout(): Boolean
+}
+
+class FakeCustomerRingController(
+    private val clock: ControlClock,
+    private val maxDurationSeconds: Long = GeneratedRestrictionConfig.RING_MAX_DURATION_SECONDS.toLong()
+) : CustomerRingController {
+    override var isRinging: Boolean = false
+        private set
+    override var autoStopAt: Instant? = null
+        private set
+    private val _auditLog = mutableListOf<RingAuditEntry>()
+    override val auditLog: List<RingAuditEntry>
+        get() = _auditLog.toList()
+
+    override fun startCustomerRing(
+        requestedByCustomer: Boolean,
+        flags: EffectiveControlFlags,
+        actorUid: String,
+        isAuthorizedAdmin: Boolean,
+        reason: String
+    ): Boolean {
+        if (!requestedByCustomer) return false
+        if (actorUid != "customer" && !isAuthorizedAdmin) return false
+        if (isAuthorizedAdmin && reason.trim().length < 5) return false
+        if (!flags.isFeatureEnabled(FinancingFeatureFlag.RING)) return false
+        isRinging = true
+        autoStopAt = clock.now().plusSeconds(maxDurationSeconds)
+        _auditLog.add(
+            RingAuditEntry(
+                action = "RING_STARTED",
+                actorUid = actorUid,
+                isAuthorizedAdmin = isAuthorizedAdmin,
+                customerRequested = true,
+                reason = reason.trim(),
+                timestampIso = clock.now().toString()
+            )
+        )
+        return true
+    }
+
+    override fun stopRing(actorUid: String, isAuthorizedAdmin: Boolean, reason: String) {
+        isRinging = false
+        autoStopAt = null
+        _auditLog.add(
+            RingAuditEntry(
+                action = "RING_STOPPED",
+                actorUid = actorUid,
+                isAuthorizedAdmin = isAuthorizedAdmin,
+                customerRequested = !isAuthorizedAdmin && actorUid != "auto-timeout",
+                reason = reason.trim(),
+                timestampIso = clock.now().toString()
+            )
+        )
+    }
+
+    override fun checkAutoTimeout(): Boolean {
+        val stopAt = autoStopAt ?: return false
+        if (!clock.now().isBefore(stopAt)) {
+            stopRing(actorUid = "auto-timeout", isAuthorizedAdmin = false, reason = "Auto-timeout expired")
+            return true
+        }
+        return false
+    }
+}
+
+/**
+ * Result of device-side reconciliation after reboot or connectivity restoration.
+ */
+data class RebootReconciliationReport(
+    val liftedActions: List<DeviceCommandAction>,
+    val ringAutoStopped: Boolean,
+    val prunedLocationSamples: Int,
+    val pendingReleaseRetryRequired: Boolean
+)
+
+/**
+ * Runs on BOOT_COMPLETED / network restore to enforce safety invariants:
+ * - Turning any flag OFF immediately lifts that active restriction
+ * - Timed-out rings auto-stop
+ * - Expired location entries are pruned
+ * - RELEASE_PENDING always schedules a retry until device confirmation completes
+ */
+class RebootReconciler(
+    private val locationController: LocationPrivacyController,
+    private val ringController: CustomerRingController
+) {
+    fun reconcile(
+        state: DeviceControlState,
+        activeRestrictions: MutableSet<ActiveRestrictionKind>,
+        flags: EffectiveControlFlags
+    ): RebootReconciliationReport {
+        val lifted = mutableListOf<DeviceCommandAction>()
+
+        if (state == DeviceControlState.RELEASE_PENDING || state == DeviceControlState.RELEASED) {
+            if (activeRestrictions.isNotEmpty()) {
+                lifted.add(DeviceCommandAction.RELEASE)
+                activeRestrictions.clear()
+            }
+            locationController.stopTracking()
+            ringController.stopRing()
+            val pruned = locationController.pruneExpired()
+            return RebootReconciliationReport(
+                liftedActions = lifted,
+                ringAutoStopped = false,
+                prunedLocationSamples = pruned,
+                pendingReleaseRetryRequired = state == DeviceControlState.RELEASE_PENDING
+            )
+        }
+
+        if (
+            (activeRestrictions.contains(ActiveRestrictionKind.PARTIAL_LOCK) ||
+                activeRestrictions.contains(ActiveRestrictionKind.FULL_LOCK)) &&
+            !flags.isFeatureEnabled(FinancingFeatureFlag.LOCK)
+        ) {
+            activeRestrictions.remove(ActiveRestrictionKind.PARTIAL_LOCK)
+            activeRestrictions.remove(ActiveRestrictionKind.FULL_LOCK)
+            lifted.add(DeviceCommandAction.UNLOCK)
+        }
+
+        if (
+            activeRestrictions.contains(ActiveRestrictionKind.LOCATION_TRACKING) &&
+            !flags.isFeatureEnabled(FinancingFeatureFlag.LOCATION)
+        ) {
+            activeRestrictions.remove(ActiveRestrictionKind.LOCATION_TRACKING)
+            locationController.stopTracking()
+            lifted.add(DeviceCommandAction.STOP_LOCATION)
+        }
+
+        var ringTimedOut = ringController.checkAutoTimeout()
+        if (
+            activeRestrictions.contains(ActiveRestrictionKind.RINGING) &&
+            (!flags.isFeatureEnabled(FinancingFeatureFlag.RING) || ringTimedOut)
+        ) {
+            activeRestrictions.remove(ActiveRestrictionKind.RINGING)
+            ringController.stopRing()
+            if (!ringTimedOut) {
+                lifted.add(DeviceCommandAction.STOP_RING)
+            }
+        }
+
+        if (
+            activeRestrictions.contains(ActiveRestrictionKind.FACTORY_RESET_BLOCK) &&
+            !flags.isFeatureEnabled(FinancingFeatureFlag.FACTORY_RESET_BLOCK)
+        ) {
+            activeRestrictions.remove(ActiveRestrictionKind.FACTORY_RESET_BLOCK)
+            lifted.add(DeviceCommandAction.CLEAR_FACTORY_RESET_BLOCK)
+        }
+
+        val pruned = locationController.pruneExpired()
+        return RebootReconciliationReport(
+            liftedActions = lifted,
+            ringAutoStopped = ringTimedOut,
+            prunedLocationSamples = pruned,
+            pendingReleaseRetryRequired = false
+        )
+    }
+}
+
+/**
+ * Deterministic fake provider strictly for automated testing and simulations.
+ * Never performs real OS control.
+ */
+class FakeDeviceControlProvider(
+    val authorityMode: DeviceAuthorityMode = DeviceAuthorityMode.SIMULATED_ONLY
+) {
+    val providerId: String = "fake-android-device-control-v1"
+    val isSimulated: Boolean = true
+    val appliedCommands: MutableList<SignedDeviceCommand> = mutableListOf()
+    val activeRestrictions: MutableSet<ActiveRestrictionKind> = mutableSetOf()
+    var failNextCount: Int = 0
+    var managementRelinquished: Boolean = false
+        private set
+
+    fun apply(cmd: SignedDeviceCommand): Result<Unit> {
+        if (failNextCount > 0) {
+            failNextCount -= 1
+            return Result.failure(IllegalStateException("Simulated transient device failure"))
+        }
+        if (
+            cmd.action == DeviceCommandAction.BLOCK_FACTORY_RESET &&
+            authorityMode != DeviceAuthorityMode.DEVICE_OWNER_TEST &&
+            authorityMode != DeviceAuthorityMode.AUTHORIZED_OEM_FINANCING
+        ) {
+            return Result.failure(
+                UnsupportedOperationException("Factory reset block unavailable under $authorityMode")
+            )
+        }
+        when (cmd.action) {
+            DeviceCommandAction.RESTRICT_PARTIAL -> activeRestrictions.add(ActiveRestrictionKind.PARTIAL_LOCK)
+            DeviceCommandAction.RESTRICT_FULL -> {
+                activeRestrictions.remove(ActiveRestrictionKind.PARTIAL_LOCK)
+                activeRestrictions.add(ActiveRestrictionKind.FULL_LOCK)
+            }
+            DeviceCommandAction.UNLOCK -> {
+                activeRestrictions.remove(ActiveRestrictionKind.PARTIAL_LOCK)
+                activeRestrictions.remove(ActiveRestrictionKind.FULL_LOCK)
+            }
+            DeviceCommandAction.ENABLE_LOCATION -> activeRestrictions.add(ActiveRestrictionKind.LOCATION_TRACKING)
+            DeviceCommandAction.STOP_LOCATION -> activeRestrictions.remove(ActiveRestrictionKind.LOCATION_TRACKING)
+            DeviceCommandAction.RING -> activeRestrictions.add(ActiveRestrictionKind.RINGING)
+            DeviceCommandAction.STOP_RING -> activeRestrictions.remove(ActiveRestrictionKind.RINGING)
+            DeviceCommandAction.BLOCK_FACTORY_RESET -> activeRestrictions.add(ActiveRestrictionKind.FACTORY_RESET_BLOCK)
+            DeviceCommandAction.CLEAR_FACTORY_RESET_BLOCK -> activeRestrictions.remove(ActiveRestrictionKind.FACTORY_RESET_BLOCK)
+            DeviceCommandAction.RELEASE -> {
+                activeRestrictions.clear()
+                managementRelinquished = true
+            }
+            DeviceCommandAction.REMIND, DeviceCommandAction.NOTICE -> Unit
+        }
+        appliedCommands.add(cmd)
+        return Result.success(Unit)
+    }
+}

@@ -1,0 +1,25 @@
+{
+  "realDeviceRestrictionsEnabled": false,
+  "features": {
+    "lock": false,
+    "location": false,
+    "relocationAlert": false,
+    "ring": false,
+    "factoryResetBlock": false,
+    "reminders": false
+  },
+  "policy": {
+    "requireDocumentedPlatformAuthorization": true,
+    "requireExplicitCustomerConsent": true,
+    "emergencyAccessAlwaysAllowed": true,
+    "providerMode": "SIMULATED_ONLY",
+    "partialRestrictionMinDpd": 30,
+    "fullRestrictionMinDpd": 60,
+    "restoreSlaMinutes": 60,
+    "locationRetentionHours": 72,
+    "ringMaxDurationSeconds": 120,
+    "relocationThresholdMeters": 5000,
+    "commandExpiryMinutes": 15,
+    "offlineReleaseTokenExpiryHours": 72
+  }
+}

@@ -9,6 +9,15 @@ import {
   TARGET_MANUFACTURERS,
   validateCompatibilityRegistryEntry,
 } from '../src/compatibilityEngine';
+import {
+  computeRequiredLiftActions,
+  DEVICE_RESTRICTION_CONFIG,
+  isCommandActionPermittedByFlags,
+  isFeatureEnabled,
+  REAL_DEVICE_RESTRICTIONS_ENABLED,
+  resolveBooleanFlag,
+  resolveDeviceRestrictionConfig,
+} from '../src/featureFlags';
 import { InMemoryTransactionalStore } from '../src/inMemoryStore';
 import { EmiGuardBackendService } from '../src/services';
 import { AuthContext } from '../src/types';
@@ -227,5 +236,88 @@ describe('Universal Android Compatibility Engine & Safety Validation', () => {
     });
     assert.equal(gate.selectedProvider, 'SIMULATED_DEV');
     assert.equal(gate.allowedForAuthorizedFinancing, false);
+  });
+});
+
+describe('Centralized Device Restriction Flag Configuration', () => {
+  it('defaults to safe OFF values synced from shared/device-restriction-config.json', () => {
+    assert.equal(REAL_DEVICE_RESTRICTIONS_ENABLED, false);
+    assert.equal(DEVICE_RESTRICTION_CONFIG.realDeviceRestrictionsEnabled, false);
+    assert.equal(DEVICE_RESTRICTION_CONFIG.requireDocumentedPlatformAuthorization, true);
+    assert.equal(DEVICE_RESTRICTION_CONFIG.requireExplicitCustomerConsent, true);
+    assert.equal(DEVICE_RESTRICTION_CONFIG.emergencyAccessAlwaysAllowed, true);
+    assert.equal(DEVICE_RESTRICTION_CONFIG.providerMode, 'SIMULATED_ONLY');
+    for (const key of ['lock', 'location', 'relocationAlert', 'ring', 'factoryResetBlock', 'reminders'] as const) {
+      assert.equal(DEVICE_RESTRICTION_CONFIG.features[key], false);
+      assert.equal(isFeatureEnabled(key, DEVICE_RESTRICTION_CONFIG), false);
+    }
+  });
+
+  it('enforces disable-only overrides (env can never turn an OFF flag ON)', () => {
+    assert.equal(resolveBooleanFlag('true', false), false);
+    assert.equal(resolveBooleanFlag('1', false), false);
+    assert.equal(resolveBooleanFlag('false', true), false);
+    assert.equal(resolveBooleanFlag(' FALSE ', true), false);
+    assert.equal(resolveBooleanFlag('off', true), false);
+    assert.equal(resolveBooleanFlag('invalid', true), true);
+    assert.equal(resolveBooleanFlag('', true), true);
+    assert.equal(resolveBooleanFlag(undefined, false), false);
+
+    // Attempting to force everything ON via env when JSON is false must fail closed
+    const forced = resolveDeviceRestrictionConfig({
+      REAL_DEVICE_RESTRICTIONS_ENABLED: 'true',
+      FLAG_LOCK: 'true',
+      FLAG_LOCATION: 'true',
+      PROVIDER_MODE: 'AUTHORIZED_OEM_FINANCING',
+    });
+    assert.equal(forced.realDeviceRestrictionsEnabled, false);
+    assert.equal(forced.features.lock, false);
+    assert.equal(forced.features.location, false);
+    assert.equal(forced.providerMode, 'SIMULATED_ONLY');
+
+    // When a hypothetical base config enables flags, env can disable individual ones
+    const enabledBase = {
+      ...DEVICE_RESTRICTION_CONFIG,
+      realDeviceRestrictionsEnabled: true,
+      providerMode: 'AUTHORIZED_DEVICE_LOCK_MANAGER',
+      features: {
+        lock: true,
+        location: true,
+        relocationAlert: true,
+        ring: true,
+        factoryResetBlock: true,
+        reminders: true,
+      },
+    };
+    const partiallyDisabled = resolveDeviceRestrictionConfig(
+      { FLAG_LOCK: 'false', FLAG_LOCATION: '0' },
+      enabledBase
+    );
+    assert.equal(isFeatureEnabled('lock', partiallyDisabled), false);
+    assert.equal(isFeatureEnabled('location', partiallyDisabled), false);
+    assert.equal(isFeatureEnabled('ring', partiallyDisabled), true);
+    assert.equal(isFeatureEnabled('reminders', partiallyDisabled), true);
+
+    // Master flag off disables every feature even if individual flags are true
+    const masterOff = resolveDeviceRestrictionConfig(
+      { REAL_DEVICE_RESTRICTIONS_ENABLED: 'false' },
+      enabledBase
+    );
+    assert.equal(isFeatureEnabled('ring', masterOff), false);
+    assert.equal(isFeatureEnabled('lock', masterOff), false);
+  });
+
+  it('never blocks UNLOCK, STOP_RING, or RELEASE and computes automatic lifts when flags turn OFF', () => {
+    for (const action of ['UNLOCK', 'STOP_RING', 'RELEASE', 'STOP_LOCATION', 'CLEAR_FACTORY_RESET_BLOCK']) {
+      assert.equal(isCommandActionPermittedByFlags(action, DEVICE_RESTRICTION_CONFIG), true);
+    }
+    assert.equal(isCommandActionPermittedByFlags('RESTRICT_FULL', DEVICE_RESTRICTION_CONFIG), false);
+    assert.equal(isCommandActionPermittedByFlags('RING', DEVICE_RESTRICTION_CONFIG), false);
+
+    const lifts = computeRequiredLiftActions(
+      ['FULL_LOCK', 'LOCATION_TRACKING', 'RINGING', 'FACTORY_RESET_BLOCK'],
+      DEVICE_RESTRICTION_CONFIG
+    );
+    assert.deepEqual(lifts, ['UNLOCK', 'STOP_LOCATION', 'STOP_RING', 'CLEAR_FACTORY_RESET_BLOCK']);
   });
 });

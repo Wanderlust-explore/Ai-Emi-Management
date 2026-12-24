@@ -118,6 +118,7 @@ import `in`.emiguard.feature.auth.AuthViewModel
 import `in`.emiguard.feature.auth.EmailVerificationScreen
 import `in`.emiguard.feature.auth.SessionVerificationStatus
 import `in`.emiguard.feature.auth.SignInScreen
+import `in`.emiguard.feature.compatibility.AdminDeviceHealthConsole
 import `in`.emiguard.feature.compatibility.CompatibilityDashboardScreen
 import `in`.emiguard.feature.customers.CustomerDetailScreen
 import `in`.emiguard.feature.customers.CustomersListScreen
@@ -890,6 +891,7 @@ class AdminMainActivity : ComponentActivity() {
                         val role = authState.membership?.role
                         AdminShell(
                             isExpanded = widthSizeClass != WindowWidthSizeClass.Compact,
+                            currentStaffUid = authState.userUid ?: "",
                             isOnline = isOnline,
                             lastSync = lastSync,
                             uiState = uiState,
@@ -917,6 +919,7 @@ class AdminMainActivity : ComponentActivity() {
 @Composable
 private fun AdminShell(
     isExpanded: Boolean,
+    currentStaffUid: String,
     isOnline: Boolean,
     lastSync: String,
     uiState: AdminDashboardState,
@@ -932,6 +935,7 @@ private fun AdminShell(
 ) {
     var activeTab by remember { mutableStateOf(AdminTab.DASHBOARD) }
     var showMoreSheet by remember { mutableStateOf(false) }
+    var showHealthConsole by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(uiState.statusMessage) {
@@ -1045,12 +1049,47 @@ private fun AdminShell(
                             hasMorePayments = uiState.hasMorePayments,
                             onLoadMore = adminVm::loadMorePayments
                         )
-                        AdminTab.COMPATIBILITY -> CompatibilityDashboardScreen(
-                            localDeviceSnapshot = uiState.localDeviceSnapshot,
-                            registryEntries = uiState.compatibilityEntries,
-                            onRefreshRegistry = adminVm::refreshAll,
-                            onRunLocalSelfCheck = adminVm::runLocalCompatibilityCheck
-                        )
+                        AdminTab.COMPATIBILITY -> Column(modifier = Modifier.fillMaxSize()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = EmiGuardSpacing.Lg, vertical = EmiGuardSpacing.Sm),
+                                horizontalArrangement = Arrangement.spacedBy(EmiGuardSpacing.Sm)
+                            ) {
+                                FilterChip(
+                                    selected = !showHealthConsole,
+                                    onClick = { showHealthConsole = false },
+                                    label = { Text("Compatibility") }
+                                )
+                                FilterChip(
+                                    selected = showHealthConsole,
+                                    onClick = { showHealthConsole = true },
+                                    label = { Text("Health & Controls") }
+                                )
+                            }
+                            if (showHealthConsole) {
+                                AdminDeviceHealthConsole(
+                                    currentStaffUid = currentStaffUid,
+                                    healthSnapshots = emptyList(),
+                                    pendingApprovals = emptyList(),
+                                    notices = emptyList(),
+                                    alerts = emptyList(),
+                                    restoreSlaCountdownMinutes = null,
+                                    onRequestFullRestriction = { _, _ -> },
+                                    onApproveFullRestriction = { _ -> },
+                                    onRejectFullRestriction = { _ -> },
+                                    onUnlockDevice = { _ -> },
+                                    onReleaseDevice = { _ -> }
+                                )
+                            } else {
+                                CompatibilityDashboardScreen(
+                                    localDeviceSnapshot = uiState.localDeviceSnapshot,
+                                    registryEntries = uiState.compatibilityEntries,
+                                    onRefreshRegistry = adminVm::refreshAll,
+                                    onRunLocalSelfCheck = adminVm::runLocalCompatibilityCheck
+                                )
+                            }
+                        }
                         AdminTab.REPORTS -> ReportsAndAuditScreen(
                             metrics = uiState.metrics,
                             summaries = uiState.dailySummaries.ifEmpty {

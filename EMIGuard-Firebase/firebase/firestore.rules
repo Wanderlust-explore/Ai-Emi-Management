@@ -432,6 +432,81 @@ service cloud.firestore {
         allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
         allow write: if false;
       }
+
+      // Device-financing control state machine — strictly backend-writable only
+      match /device_control_records/{agreementId} {
+        allow get: if isValidId(agreementId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /state_transition_logs/{logId} {
+        allow get: if isValidId(logId) && hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'AUDITOR']);
+        allow list: if hasAnyRole(orgId, ['PLATFORM_ADMIN', 'OWNER', 'BRANCH_MANAGER', 'AUDITOR'])
+          && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      // Signed commands, offline release tokens, and raw location samples — strictly backend-only
+      match /device_commands/{commandId} {
+        allow read, write: if false;
+      }
+
+      match /offline_release_tokens/{tokenId} {
+        allow read, write: if false;
+      }
+
+      match /device_location_samples/{sampleId} {
+        allow read, write: if false;
+      }
+
+      match /device_health_snapshots/{deviceId} {
+        allow get: if isValidId(deviceId) && isActiveStaff(orgId);
+        allow list: if isActiveStaff(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /full_restriction_approvals/{requestId} {
+        allow get: if isValidId(requestId) && isBranchManagerOrAbove(orgId);
+        allow list: if isBranchManagerOrAbove(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /device_notices/{noticeId} {
+        allow get: if isValidId(noticeId) && (
+          isActiveStaff(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isActiveStaff(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
+
+      match /device_admin_alerts/{alertId} {
+        allow get: if isValidId(alertId) && isBranchManagerOrAbove(orgId);
+        allow list: if isBranchManagerOrAbove(orgId) && resource.data.organizationId == orgId;
+        allow write: if false;
+      }
+
+      match /ring_audit_logs/{logId} {
+        allow get: if isValidId(logId) && (
+          isBranchManagerOrAbove(orgId) ||
+          isSelfCustomerDoc(resource.data)
+        );
+        allow list: if resource.data.organizationId == orgId && (
+          isBranchManagerOrAbove(orgId) ||
+          (isSignedIn() && resource.data.linkedUserId == request.auth.uid)
+        );
+        allow write: if false;
+      }
     }
   }
 }

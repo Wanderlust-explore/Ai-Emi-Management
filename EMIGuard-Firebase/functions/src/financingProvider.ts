@@ -1,3 +1,4 @@
+import { REAL_DEVICE_RESTRICTIONS_ENABLED } from './featureFlags';
 import { DomainError, ProviderStatusRecord } from './types';
 
 /**
@@ -22,7 +23,7 @@ export interface FinancingProviderAdapter {
   }): ProviderStatusRecord;
 }
 
-export const REAL_DEVICE_RESTRICTIONS_ENABLED = false;
+export { REAL_DEVICE_RESTRICTIONS_ENABLED };
 
 export class SimulatedFinancingProvider implements FinancingProviderAdapter {
   readonly providerId = 'emiguard-dev-simulator-v1';
